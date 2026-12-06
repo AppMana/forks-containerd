@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/containerd/containerd/v2/pkg/testutil"
 	"github.com/containerd/containerd/v2/pkg/testutil/clonetest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +36,7 @@ import (
 // run on, and requires the volume's copy of the file to share every other
 // extent with the image and the device to write a small fraction of it.
 func TestImageVolumeWritableCopyUpClones(t *testing.T) {
+	testutil.RequiresRoot(t)
 	large := make([]byte, 64<<20)
 	_, err := rand.Read(large)
 	require.NoError(t, err)
