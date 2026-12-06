@@ -149,11 +149,15 @@ func (c *criService) getImageVolumeHostPath(podID, imageID string) string {
 	return filepath.Join(c.config.StateDir, imageVolumeDir, podID, imageID)
 }
 
+// writableImageVolumePrefix starts the directory name of every writable
+// image volume of a pod.
+const writableImageVolumePrefix = "volume-"
+
 // getWritableImageVolumeHostPath returns the directory of the writable image
 // volume volumeName, which has its own snapshot unlike the read-only mounts
 // that share the image's directory. Volume names are unique within a pod.
 func (c *criService) getWritableImageVolumeHostPath(podID, volumeName string) string {
-	return filepath.Join(c.config.StateDir, imageVolumeDir, podID, "volume-"+volumeName)
+	return filepath.Join(c.config.StateDir, imageVolumeDir, podID, writableImageVolumePrefix+volumeName)
 }
 
 // getImageVolumeBaseDir returns the image volume base directory for cleanup.

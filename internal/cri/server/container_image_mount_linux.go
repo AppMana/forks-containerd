@@ -23,14 +23,59 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	kernel "github.com/containerd/containerd/v2/pkg/kernelversion"
+	"github.com/containerd/containerd/v2/plugins"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
+
+// cloningSnapshotters make an active snapshot by cloning its parent, so a
+// write to a large file costs the blocks written rather than a copy of the
+// file.
+var cloningSnapshotters = []string{"reflink", "btrfs", "zfs", "devmapper"}
+
+// writableImageVolumeSnapshotter returns the snapshotter that holds writable
+// image volumes, or an error naming why it cannot.
+func (c *criService) writableImageVolumeSnapshotter(ctx context.Context, extraMount *runtime.Mount, _ string) (string, error) {
+	if len(extraMount.GetUidMappings()) > 0 || len(extraMount.GetGidMappings()) > 0 {
+		return "", fmt.Errorf("writable image volumes do not support user namespaces")
+	}
+	name := c.config.ImageVolumeWritableSnapshotter
+	if !slices.Contains(cloningSnapshotters, name) {
+		return "", fmt.Errorf("image_volume_writable_snapshotter is %q, which copies files up on first write; writable image volumes need a snapshotter that clones its parent: %s", name, strings.Join(cloningSnapshotters, ", "))
+	}
+	resp, err := c.client.IntrospectionService().Plugins(ctx, fmt.Sprintf("type==%s, id==%s", plugins.SnapshotPlugin, name))
+	if err != nil {
+		return "", fmt.Errorf("failed to look up the %s snapshotter: %w", name, err)
+	}
+	for _, p := range resp.Plugins {
+		if p.Type != plugins.SnapshotPlugin.String() || p.ID != name {
+			continue
+		}
+		if p.InitErr != nil {
+			return "", fmt.Errorf("writable image volumes use the %s snapshotter, which failed to load: %s", name, p.InitErr.Message)
+		}
+		if c.client.SnapshotService(name) == nil {
+			break
+		}
+		return name, nil
+	}
+	return "", fmt.Errorf("writable image volumes use the %s snapshotter, which this containerd does not have", name)
+}
+
+// imageVolumeSnapshotter returns the snapshotter that held the image volume
+// directory entry of a pod.
+func (c *criService) imageVolumeSnapshotter(entry, runtimeSnapshotter string) string {
+	if strings.HasPrefix(entry, writableImageVolumePrefix) {
+		return c.config.ImageVolumeWritableSnapshotter
+	}
+	return runtimeSnapshotter
+}
 
 var (
 	volatileSupported     bool

@@ -114,6 +114,10 @@ func (c *criService) mutateImageMount(
 	target := c.getImageVolumeHostPath(sandboxID, imageID)
 	if volumeName != "" {
 		target = c.getWritableImageVolumeHostPath(sandboxID, volumeName)
+		snapshotter, err = c.writableImageVolumeSnapshotter(ctx, extraMount, snapshotter)
+		if err != nil {
+			return fmt.Errorf("writable image volume %q: %w", volumeName, err)
+		}
 	}
 
 	// Already mounted in another container on the same pod
@@ -252,8 +256,13 @@ func (c *criService) cleanupImageMounts(
 		if err != nil {
 			return fmt.Errorf("failed to unmount image volume component %q: %w", target, err)
 		}
-		err = s.Remove(ctx, target)
-		if err != nil && !errdefs.IsNotFound(err) {
+		s := s
+		if name := c.imageVolumeSnapshotter(entry.Name(), snapshotter); name != snapshotter {
+			s = c.client.SnapshotService(name)
+		}
+		if s == nil {
+			log.G(ctx).WithField("target", target).Warn("snapshotter of image volume is not loaded; leaving its snapshot to garbage collection")
+		} else if err = s.Remove(ctx, target); err != nil && !errdefs.IsNotFound(err) {
 			return fmt.Errorf("failed to removing snapshot: %w", err)
 		}
 		err = os.Remove(target)

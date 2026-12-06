@@ -79,6 +79,7 @@ func DefaultRuntimeConfig() RuntimeConfig {
 	toml.Unmarshal([]byte(defaultRuncV2Opts), &m)
 
 	return RuntimeConfig{
+		ImageVolumeWritableSnapshotter: "reflink",
 		CniConfig: CniConfig{
 			NetworkPluginBinDirs:       defaultNetworkPluginBinDirs(),
 			NetworkPluginConfDir:       "/etc/cni/net.d",

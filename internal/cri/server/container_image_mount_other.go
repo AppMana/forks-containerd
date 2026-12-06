@@ -49,3 +49,14 @@ func ensureImageVolumeMounted(target string) (bool, error) {
 func (c *criService) getImageVolumeSnapshotOpts(ctx context.Context, mount *runtime.Mount) ([]snapshots.Opt, error) {
 	return nil, nil
 }
+
+// writableImageVolumeSnapshotter returns the runtime snapshotter: off Linux
+// a writable image volume is a scratch the runtime snapshotter layers over
+// the image.
+func (c *criService) writableImageVolumeSnapshotter(_ context.Context, _ *runtime.Mount, runtimeSnapshotter string) (string, error) {
+	return runtimeSnapshotter, nil
+}
+
+func (c *criService) imageVolumeSnapshotter(_, runtimeSnapshotter string) string {
+	return runtimeSnapshotter
+}
