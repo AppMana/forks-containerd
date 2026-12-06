@@ -55,7 +55,15 @@ func init() {
 			}
 
 			ic.Meta.Exports[plugins.SnapshotterRootDir] = root
-			return reflink.NewSnapshotter(root)
+			sn, err := reflink.NewSnapshotter(root)
+			if err != nil {
+				return nil, initError(err)
+			}
+			return sn, nil
 		},
 	})
+}
+
+func initError(err error) error {
+	return err
 }
