@@ -20,6 +20,7 @@ package plugin
 
 import (
 	"errors"
+	"fmt"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
@@ -64,6 +65,12 @@ func init() {
 	})
 }
 
+// initError skips the plugin, as btrfs does off btrfs, when its root cannot
+// clone: most hosts never use writable image volumes, so that is not a
+// failure. The message stays in the plugin's init error for CRI to quote.
 func initError(err error) error {
+	if errors.Is(err, reflink.ErrNoReflink) {
+		return fmt.Errorf("%w: %w", err, plugin.ErrSkipPlugin)
+	}
 	return err
 }
