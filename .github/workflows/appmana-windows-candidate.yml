@@ -151,7 +151,14 @@ jobs:
         run: |
           make binaries GO_BUILD_FLAGS="-mod=vendor"
           sudo -E PATH=$PATH make install
+      - name: Install xfsprogs and btrfs-progs
+        run: sudo apt-get install -y xfsprogs btrfs-progs
+      - name: Overlay copy-up clone tests on loop btrfs, XFS and XFS on ext4 as root
+        run: |
+          uname -r
+          sudo -E PATH=$PATH go test -count=1 -v -run 'TestOverlayCopyUp' ./plugins/snapshots/overlay -test.root
       - name: Image volume overlayfs unit tests as root
+        if: ${{ !cancelled() }}
         run: sudo -E PATH=$PATH go test -count=1 -v -run 'TestMutateImageMount|TestImageVolume|TestCleanupImageMounts' ./internal/cri/server -test.root
       - name: Image volume CRI integration tests
         if: ${{ !cancelled() }}
