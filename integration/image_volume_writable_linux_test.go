@@ -20,11 +20,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/integration/images"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
@@ -55,12 +57,29 @@ func execOutput(t *testing.T, cnID string, cmd ...string) string {
 	return string(stdout)
 }
 
+// reflinkFS is the filesystem the test daemon's reflink snapshotter root is
+// on, as the CI job that set it up states in IMAGE_VOLUME_REFLINK_FS. The
+// tests that depend on it skip when it is unset.
+func reflinkFS(t *testing.T, want ...string) string {
+	t.Helper()
+	fs := os.Getenv("IMAGE_VOLUME_REFLINK_FS")
+	if fs == "" {
+		t.Skip("IMAGE_VOLUME_REFLINK_FS is not set")
+	}
+	if !slices.Contains(want, fs) {
+		t.Skipf("the reflink snapshotter root is on %s, this test needs %v", fs, want)
+	}
+	return fs
+}
+
 func TestImageVolumeWritable(t *testing.T) {
+	fs := reflinkFS(t, "xfs", "btrfs")
 	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
 	image := images.Get(images.Alpine)
 	pullImagesByCRI(t, imageService, image)
 
-	snSrv := containerdClient.SnapshotService("overlayfs")
+	roSn := containerdClient.SnapshotService("overlayfs")
+	rwSn := containerdClient.SnapshotService("reflink")
 
 	writer := newPodTCtx(t, runtimeService, t.Name()+"-writer", "image-volume")
 	writerStopped := false
@@ -121,39 +140,88 @@ echo x > /scratch/transient && rm /scratch/transient`)
 	require.NoError(t, err)
 	require.Len(t, entries, 3, "one read-only and two writable image volumes")
 
-	keys := map[string]string{}
+	// Every image volume and the directory holding its data, which must be
+	// gone once the pod is.
+	type volume struct {
+		sn      snapshots.Snapshotter
+		dataDir string
+	}
+	volumes := map[string]volume{}
 	for _, e := range entries {
 		key := filepath.Join(writer.imageVolumeDir(), e.Name())
-		mounts, err := snSrv.Mounts(ctx, key)
-		require.NoError(t, err)
-		for _, m := range mounts {
-			for _, o := range m.Options {
-				if dir, ok := strings.CutPrefix(o, "upperdir="); ok {
-					keys[key] = dir
-				}
-			}
-		}
 		mi, err := mount.Lookup(key)
 		require.NoError(t, err)
 		assert.Equal(t, key, mi.Mountpoint)
+		if !strings.HasPrefix(e.Name(), "volume-") {
+			assert.Equal(t, "overlay", mi.FSType, "read-only volume %s", key)
+			mounts, err := roSn.Mounts(ctx, key)
+			require.NoError(t, err)
+			for _, m := range mounts {
+				for _, o := range m.Options {
+					if dir, ok := strings.CutPrefix(o, "upperdir="); ok {
+						volumes[key] = volume{roSn, dir}
+					}
+				}
+			}
+			continue
+		}
+		assert.Equal(t, fs, mi.FSType, "writable volume %s", key)
+		_, err = roSn.Stat(ctx, key)
+		assert.True(t, errdefs.IsNotFound(err), "writable volume %s is not an overlayfs snapshot: %v", key, err)
+		info, err := rwSn.Stat(ctx, key)
+		require.NoError(t, err)
+		assert.Equal(t, snapshots.KindActive, info.Kind)
+		mounts, err := rwSn.Mounts(ctx, key)
+		require.NoError(t, err)
+		require.Len(t, mounts, 1)
+		v := volume{sn: rwSn}
+		if mounts[0].Type == "bind" {
+			v.dataDir = mounts[0].Source
+		}
+		volumes[key] = v
 	}
-	require.Len(t, keys, 3)
+	require.Len(t, volumes, 3)
 
 	writer.stop(true)
 	writerStopped = true
 
 	require.Eventually(t, func() bool {
-		for key, upper := range keys {
-			if _, err := snSrv.Stat(ctx, key); !errdefs.IsNotFound(err) {
+		for key, v := range volumes {
+			if _, err := v.sn.Stat(ctx, key); !errdefs.IsNotFound(err) {
 				return false
 			}
-			if _, err := os.Stat(upper); !os.IsNotExist(err) {
+			if v.dataDir == "" {
+				continue
+			}
+			if _, err := os.Stat(v.dataDir); !os.IsNotExist(err) {
 				return false
 			}
 		}
 		_, err := os.Stat(writer.imageVolumeDir())
 		return os.IsNotExist(err)
-	}, 30*time.Second, 500*time.Millisecond, "snapshots and upper directories of %v should be reclaimed", keys)
+	}, 30*time.Second, 500*time.Millisecond, "snapshots and data directories of %v should be reclaimed", volumes)
 
 	assert.Contains(t, execOutput(t, readerCn, "cat", "/ro/etc/os-release"), "Alpine Linux")
+}
+
+func TestImageVolumeWritableRefused(t *testing.T) {
+	fs := reflinkFS(t, "ext4")
+	image := images.Get(images.Alpine)
+	pullImagesByCRI(t, imageService, image)
+
+	pod := newPodTCtx(t, runtimeService, t.Name(), "image-volume")
+	defer pod.stop(true)
+
+	cfg := ContainerConfig("writable", image, WithCommand("sleep", "1d"), WithWritableImageVolumeMount(image, "scratch", "/scratch"))
+	_, err := runtimeService.CreateContainer(pod.id, cfg, pod.cfg)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "writable image volumes use the reflink snapshotter, which failed to load")
+	assert.Contains(t, err.Error(), "is on "+fs+" without reflink support")
+	_, err = os.Stat(filepath.Join(pod.imageVolumeDir(), "volume-scratch"))
+	assert.True(t, os.IsNotExist(err), "a refused writable volume leaves no mount point")
+
+	reader := pod.createContainer("reader", image, criruntime.ContainerState_CONTAINER_RUNNING,
+		WithCommand("sleep", "1d"),
+		WithImageVolumeMount(image, "", "/ro"))
+	assert.Contains(t, execOutput(t, reader, "cat", "/ro/etc/os-release"), "Alpine Linux")
 }

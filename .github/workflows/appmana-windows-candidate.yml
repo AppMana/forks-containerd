@@ -151,11 +151,34 @@ jobs:
         run: |
           make binaries GO_BUILD_FLAGS="-mod=vendor"
           sudo -E PATH=$PATH make install
-      - name: Image volume overlayfs unit tests as root
-        run: sudo -E PATH=$PATH go test -count=1 -v -run 'TestMutateImageMount|TestImageVolume|TestCleanupImageMounts' ./internal/cri/server -test.root
-      - name: Image volume CRI integration tests
+      - name: Install xfsprogs and btrfs-progs
+        run: sudo apt-get install -y xfsprogs btrfs-progs
+      - name: Reflink snapshotter tests on loop btrfs, XFS, ext4 and tmpfs as root
+        run: sudo -E PATH=$PATH go test -count=1 -v ./plugins/snapshots/reflink -test.root
+      - name: Image volume CRI unit tests as root
         if: ${{ !cancelled() }}
-        run: CONTAINERD_RUNTIME=io.containerd.runc.v2 FOCUS='^TestImageVolume' make cri-integration
+        run: sudo -E PATH=$PATH go test -count=1 -v -run 'TestMutateImageMount|TestImageVolume|TestCleanupImageMounts' ./internal/cri/server -test.root
+      - name: Image volume CRI integration tests with the reflink root on XFS, btrfs and ext4
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          declare -A mkfs=([xfs]="mkfs.xfs -f -m reflink=1" [btrfs]="mkfs.btrfs -f" [ext4]="mkfs.ext4 -F -q")
+          declare -A pass=([xfs]=TestImageVolumeWritable [btrfs]=TestImageVolumeWritable [ext4]=TestImageVolumeWritableRefused)
+          declare -A skip=([xfs]=TestImageVolumeWritableRefused [btrfs]=TestImageVolumeWritableRefused [ext4]=TestImageVolumeWritable)
+          for fs in xfs btrfs ext4; do
+            img="$RUNNER_TEMP/reflink-$fs.img"
+            mnt="/mnt/reflink-$fs"
+            truncate -s 4G "$img"
+            ${mkfs[$fs]} "$img"
+            sudo mkdir -p "$mnt"
+            sudo mount -o loop "$img" "$mnt"
+            log="$RUNNER_TEMP/cri-integration-$fs.log"
+            IMAGE_VOLUME_REFLINK_ROOT="$mnt/reflink" IMAGE_VOLUME_REFLINK_FS=$fs \
+              CONTAINERD_RUNTIME=io.containerd.runc.v2 FOCUS='^TestImageVolume' make cri-integration 2>&1 | tee "$log"
+            grep -qx -- "--- PASS: ${pass[$fs]} ([0-9.]*s)" "$log"
+            grep -qx -- "--- SKIP: ${skip[$fs]} ([0-9.]*s)" "$log"
+            sudo umount "$mnt"
+          done
   release:
     if: github.ref_type == 'tag'
     needs: [build, native-tests, linux, image-volume-linux]

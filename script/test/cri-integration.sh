@@ -50,6 +50,9 @@ CMD+="env "
 if [ -n "${RUNC_FLAVOR:-}" ]; then
   CMD+="RUNC_FLAVOR=${RUNC_FLAVOR} "
 fi
+if [ -n "${IMAGE_VOLUME_REFLINK_FS:-}" ]; then
+  CMD+="IMAGE_VOLUME_REFLINK_FS=${IMAGE_VOLUME_REFLINK_FS} "
+fi
 CMD+="${PWD}/bin/cri-integration.test${EXE_SUFFIX}"
 
 ${CMD} --test.run="${FOCUS}" --test.v \

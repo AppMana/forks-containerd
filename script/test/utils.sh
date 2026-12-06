@@ -73,6 +73,12 @@ EOF
   enable_selinux = true
 EOF
   fi
+  if [ -n "${IMAGE_VOLUME_REFLINK_ROOT:-}" ]; then
+    cat >>${config_file} <<EOF
+[plugins."io.containerd.snapshotter.v1.reflink"]
+  root_path = "${IMAGE_VOLUME_REFLINK_ROOT}"
+EOF
+  fi
   if [ -n "${CONTAINERD_RUNTIME}" ]; then
     cat >>${config_file} <<EOF
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
