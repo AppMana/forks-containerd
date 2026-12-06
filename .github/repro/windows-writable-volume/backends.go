@@ -71,6 +71,7 @@ type vhdxBackend struct {
 	layer   string
 	size    int64
 	base    string
+	child   string
 }
 
 func (b *vhdxBackend) prepare(ctx context.Context, s *session) error {
@@ -93,7 +94,11 @@ func (b *vhdxBackend) newPodFlags(ctx context.Context, name string, flags vhd.At
 	if err := os.MkdirAll(p.dir, 0o755); err != nil {
 		return nil, nil, err
 	}
-	p.backing = filepath.Join(p.dir, "volume.vhdx")
+	child := b.child
+	if child == "" {
+		child = "volume.vhdx"
+	}
+	p.backing = filepath.Join(p.dir, child)
 	var phases []phase
 	t := now()
 	if b.clone {

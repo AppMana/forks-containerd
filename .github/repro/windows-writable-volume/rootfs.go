@@ -157,12 +157,16 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 		name        string
 		layers      []hcsshim.Layer
 		layerFolder bool
+		child       string
 	}{
-		{"vhdx_legacy_layers", legacyLayers, true},
-		{"vhdx_legacy_layers_no_layer_folder", legacyLayers, false},
-		{"vhdx_cim_layers", cimLayers, true},
-		{"vhdx_no_layers", nil, true},
+		{"vhdx_legacy_layers", legacyLayers, true, ""},
+		{"vhdx_legacy_layers_no_layer_folder", legacyLayers, false, ""},
+		{"vhdx_cim_layers", cimLayers, true, ""},
+		{"vhdx_no_layers", nil, true, ""},
+		{"vhdx_sandbox_name_legacy_layers", legacyLayers, true, "sandbox.vhdx"},
+		{"vhdx_sandbox_name_cim_layers", cimLayers, true, "sandbox.vhdx"},
 	} {
+		b.child = v.child
 		p, _, err := b.newPod(ctx, v.name)
 		if err != nil {
 			rec.err("rootfs."+v.name+".setup", err)

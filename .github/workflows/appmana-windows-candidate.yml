@@ -4,6 +4,10 @@ on:
     branches: [appmana-v2.3.6]
     tags: ['v*-appmana.post.*']
   workflow_dispatch:
+    inputs:
+      bench-modes:
+        description: Writable volume bench modes, on bench/ branches
+        default: '["ntfs-diff", "refs-diff", "refs-host-clone", "cimfs", "rootfs"]'
 permissions:
   contents: read
 env:
@@ -251,7 +255,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-2025]
-        mode: [ntfs-diff, refs-diff, refs-host-clone, cimfs, rootfs]
+        mode: ${{ fromJSON(inputs.bench-modes || '["ntfs-diff", "refs-diff", "refs-host-clone", "cimfs", "rootfs"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
