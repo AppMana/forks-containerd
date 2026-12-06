@@ -25,15 +25,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
-	"unsafe"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/testutil"
-	"github.com/containerd/continuity/testutil/loopback"
+	"github.com/containerd/containerd/v2/pkg/testutil/clonetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -46,139 +44,6 @@ const (
 	// copy-up writes the whole 256 MiB.
 	cloneTestMaxWritten = 16 << 20
 )
-
-// cloneFS is a filesystem for the copy-up tests: dir is where the overlay
-// layers go and device is the block device whose writes are counted.
-type cloneFS struct {
-	dir, device string
-}
-
-func loopMkfs(t *testing.T, size int64, mountOpts string, mkfs ...string) cloneFS {
-	t.Helper()
-	if _, err := exec.LookPath(mkfs[0]); err != nil {
-		t.Skipf("%s not installed: %v", mkfs[0], err)
-	}
-	loop, err := loopback.New(size)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { loop.Close() })
-	if out, err := exec.Command(mkfs[0], append(mkfs[1:], loop.Device)...).CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s: %v", mkfs, out, err)
-	}
-	dir := t.TempDir()
-	if err := unix.Mount(loop.Device, dir, fsTypeOf(mkfs[0]), 0, mountOpts); err != nil {
-		t.Fatalf("mount %s -o %q: %v", loop.Device, mountOpts, err)
-	}
-	t.Cleanup(func() { mount.UnmountAll(dir, unix.MNT_DETACH) })
-	return cloneFS{dir: dir, device: loop.Device}
-}
-
-func fsTypeOf(mkfs string) string {
-	return strings.TrimPrefix(mkfs, "mkfs.")
-}
-
-// xfsImageOnExt4 is the ext4 node layout: a sparse XFS image file on ext4,
-// loop-mounted.
-func xfsImageOnExt4(t *testing.T) cloneFS {
-	host := loopMkfs(t, 1<<30, "", "mkfs.ext4", "-F", "-q")
-	img := filepath.Join(host.dir, "overlayfs.xfs")
-	if err := os.WriteFile(img, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(img, 4<<30); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.Command("mkfs.xfs", "-q", "-f", "-m", "reflink=1", "-n", "ftype=1", img).CombinedOutput(); err != nil {
-		t.Fatalf("mkfs.xfs: %s: %v", out, err)
-	}
-	dir := t.TempDir()
-	if err := mount.All([]mount.Mount{{Type: "xfs", Source: img, Options: []string{"loop"}}}, dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { mount.UnmountAll(dir, unix.MNT_DETACH) })
-	// The writes that matter land on the ext4 device under the image.
-	return cloneFS{dir: dir, device: host.device}
-}
-
-func cloneFilesystems() map[string]func(*testing.T) cloneFS {
-	return map[string]func(*testing.T) cloneFS{
-		"btrfs": func(t *testing.T) cloneFS { return loopMkfs(t, 1<<30, "", "mkfs.btrfs", "-f", "-q") },
-		"btrfs-compress-zstd-3": func(t *testing.T) cloneFS {
-			return loopMkfs(t, 1<<30, "compress=zstd:3,discard=async", "mkfs.btrfs", "-f", "-q")
-		},
-		"xfs":               func(t *testing.T) cloneFS { return loopMkfs(t, 1<<30, "", "mkfs.xfs", "-f", "-q", "-m", "reflink=1") },
-		"xfs-image-on-ext4": xfsImageOnExt4,
-	}
-}
-
-// sectorsWritten reads the sectors the block device has written.
-func sectorsWritten(t *testing.T, device string) uint64 {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join("/sys/block", filepath.Base(device), "stat"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := strings.Fields(string(b))
-	n, err := strconv.ParseUint(f[6], 10, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
-
-const (
-	fsIocFiemap        = 0xC020660B
-	fiemapExtentLast   = 0x1
-	fiemapExtentShared = 0x2000
-	fiemapFlagSync     = 0x1
-	fiemapExtents      = 64
-)
-
-type fiemapExtent struct {
-	Logical, Physical, Length uint64
-	_                         [2]uint64
-	Flags                     uint32
-	_                         [3]uint32
-}
-
-type fiemap struct {
-	Start, Length               uint64
-	Flags, MappedExtents, Count uint32
-	_                           uint32
-	Extents                     [fiemapExtents]fiemapExtent
-}
-
-// sharedBytes is how many bytes of path the filesystem reports as shared
-// with another file, and how many it maps in all.
-func sharedBytes(t *testing.T, path string) (shared, total uint64) {
-	t.Helper()
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	var start uint64
-	for {
-		m := fiemap{Start: start, Length: ^uint64(0), Flags: fiemapFlagSync, Count: fiemapExtents}
-		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), fsIocFiemap, uintptr(unsafe.Pointer(&m))); errno != 0 {
-			t.Fatalf("FIEMAP %s: %v", path, errno)
-		}
-		if m.MappedExtents == 0 {
-			return
-		}
-		for _, e := range m.Extents[:m.MappedExtents] {
-			total += e.Length
-			if e.Flags&fiemapExtentShared != 0 {
-				shared += e.Length
-			}
-			start = e.Logical + e.Length
-			if e.Flags&fiemapExtentLast != 0 {
-				return
-			}
-		}
-	}
-}
 
 func writeRandomFile(t *testing.T, path string) {
 	t.Helper()
@@ -203,10 +68,10 @@ func writeRandomFile(t *testing.T, path string) {
 
 // writeThrough writes 4 KiB into the middle of the lower file through the
 // overlay mount and returns the bytes the device wrote for it.
-func writeThrough(t *testing.T, fs cloneFS, merged string) uint64 {
+func writeThrough(t *testing.T, fs clonetest.FS, merged string) uint64 {
 	t.Helper()
 	unix.Sync()
-	before := sectorsWritten(t, fs.device)
+	before := clonetest.BytesWritten(t, fs.Device)
 	f, err := os.OpenFile(filepath.Join(merged, "large"), os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -218,12 +83,12 @@ func writeThrough(t *testing.T, fs cloneFS, merged string) uint64 {
 		t.Fatal(err)
 	}
 	unix.Sync()
-	return (sectorsWritten(t, fs.device) - before) * 512
+	return clonetest.BytesWritten(t, fs.Device) - before
 }
 
 func requireCloned(t *testing.T, upper string, written uint64) {
 	t.Helper()
-	shared, total := sharedBytes(t, upper)
+	shared, total := clonetest.SharedBytes(t, upper)
 	t.Logf("copy-up wrote %d bytes; upper file shares %d of %d bytes", written, shared, total)
 	if total != cloneTestFileSize {
 		t.Fatalf("upper file maps %d bytes, want %d", total, cloneTestFileSize)
@@ -242,7 +107,7 @@ func requireCloned(t *testing.T, upper string, written uint64) {
 // layers in different btrfs subvolumes and through the snapshotter.
 func TestOverlayCopyUpClones(t *testing.T) {
 	testutil.RequiresRoot(t)
-	for name, newFS := range cloneFilesystems() {
+	for name, newFS := range clonetest.CloningFilesystems() {
 		t.Run(name, func(t *testing.T) {
 			modes := []string{"mount", "mount-volatile", "snapshotter"}
 			if strings.HasPrefix(name, "btrfs") {
@@ -256,7 +121,7 @@ func TestOverlayCopyUpClones(t *testing.T) {
 						// upper and work share a directory, as in a snapshot:
 						// overlay needs them on one filesystem, and in the
 						// subvolumes mode that directory is its own subvolume.
-						lower, layer := filepath.Join(fs.dir, "lower"), filepath.Join(fs.dir, "layer")
+						lower, layer := filepath.Join(fs.Dir, "lower"), filepath.Join(fs.Dir, "layer")
 						upper, work := filepath.Join(layer, "fs"), filepath.Join(layer, "work")
 						for _, d := range []string{lower, layer} {
 							if mode == "subvolumes" {
@@ -286,7 +151,7 @@ func TestOverlayCopyUpClones(t *testing.T) {
 						requireCloned(t, filepath.Join(upper, "large"), written)
 					case "snapshotter":
 						ctx := namespaces.WithNamespace(context.Background(), "testsuite")
-						sn, err := NewSnapshotter(filepath.Join(fs.dir, "overlayfs"))
+						sn, err := NewSnapshotter(filepath.Join(fs.Dir, "overlayfs"))
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -337,8 +202,8 @@ func TestOverlayCopyUpClones(t *testing.T) {
 // ext4 cannot clone, so copy-up writes the whole file.
 func TestOverlayCopyUpOnExt4Copies(t *testing.T) {
 	testutil.RequiresRoot(t)
-	fs := loopMkfs(t, 1<<30, "", "mkfs.ext4", "-F", "-q")
-	lower, upper, work := filepath.Join(fs.dir, "lower"), filepath.Join(fs.dir, "upper"), filepath.Join(fs.dir, "work")
+	fs := clonetest.LoopFS(t, 1<<30, "", "mkfs.ext4", "-F", "-q")
+	lower, upper, work := filepath.Join(fs.Dir, "lower"), filepath.Join(fs.Dir, "upper"), filepath.Join(fs.Dir, "work")
 	for _, d := range []string{lower, upper, work} {
 		if err := os.Mkdir(d, 0755); err != nil {
 			t.Fatal(err)

@@ -102,10 +102,15 @@ type imageVolumeTestEnv struct {
 	platform    imagespec.Platform
 }
 
-func imageVolumeTestLayer(t *testing.T) []byte {
+func imageVolumeTestLayer(t *testing.T, large []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
+	if large != nil {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "large.bin", Mode: 0644, Size: int64(len(large)), Typeflag: tar.TypeReg}))
+		_, err := tw.Write(large)
+		require.NoError(t, err)
+	}
 	for _, f := range []struct {
 		name, body string
 		dir        bool
@@ -136,14 +141,24 @@ func writeImageVolumeTestBlob(t *testing.T, ctx context.Context, cs content.Stor
 }
 
 func newImageVolumeTestEnv(t *testing.T) *imageVolumeTestEnv {
+	return newImageVolumeTestEnvOn(t, "", nil)
+}
+
+// newImageVolumeTestEnvOn puts the overlayfs snapshotter root under
+// snapshotterParent, or a temporary directory if it is "", and adds large
+// to the image as /large.bin.
+func newImageVolumeTestEnvOn(t *testing.T, snapshotterParent string, large []byte) *imageVolumeTestEnv {
 	testutil.RequiresRoot(t)
 
 	ctx := namespaces.WithNamespace(context.Background(), "k8s.io")
 	root := t.TempDir()
+	if snapshotterParent == "" {
+		snapshotterParent = root
+	}
 
 	cs, err := localcontent.NewStore(filepath.Join(root, "content"))
 	require.NoError(t, err)
-	sn, err := overlay.NewSnapshotter(filepath.Join(root, "overlayfs"))
+	sn, err := overlay.NewSnapshotter(filepath.Join(snapshotterParent, "overlayfs"))
 	if err != nil {
 		t.Skipf("overlayfs snapshotter unavailable: %v", err)
 	}
@@ -168,7 +183,7 @@ func newImageVolumeTestEnv(t *testing.T) *imageVolumeTestEnv {
 	require.NoError(t, err)
 
 	platform := platforms.DefaultSpec()
-	layer := imageVolumeTestLayer(t)
+	layer := imageVolumeTestLayer(t, large)
 	layerDesc := writeImageVolumeTestBlob(t, ctx, db.ContentStore(), imagespec.MediaTypeImageLayer, layer, nil)
 	config, err := json.Marshal(imagespec.Image{
 		Platform: imagespec.Platform{OS: goruntime.GOOS, Architecture: goruntime.GOARCH},
