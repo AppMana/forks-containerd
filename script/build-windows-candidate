@@ -9,7 +9,7 @@ output=${2:?explicit new output directory required}
 [[ "$output" == /* && ! -e "$output" ]] || { echo 'Output must be a new absolute directory' >&2; exit 2; }
 # AppMana's Go: os.RemoveAll removes directories directly under the
 # \\?\Volume{...}\ roots CimFS mounts (golang/go#83710).
-go version | grep -qF ' go1.27.3-appmana.1 ' || { echo "Build with AppMana Go go1.27.3-appmana.1, not $(go version)" >&2; exit 2; }
+go version | grep -qF ' go1.27.4-appmana.1 ' || { echo "Build with AppMana Go go1.27.4-appmana.1, not $(go version)" >&2; exit 2; }
 git diff --exit-code --quiet
 git diff --cached --exit-code --quiet
 revision=$(git rev-parse HEAD)
