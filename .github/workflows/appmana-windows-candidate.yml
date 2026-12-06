@@ -34,8 +34,8 @@ jobs:
       # \\?\Volume{...}\ roots CimFS mounts (golang/go#83710).
       - name: Install AppMana Go
         env:
-          GO_VERSION: go1.27.3-appmana.1
-          GO_SHA256: c20a657132fcdde3d7c78b1d366f70014fd670e9b9a91b27ada0b2f1303e7308
+          GO_VERSION: go1.27.4-appmana.1
+          GO_SHA256: 7c356d0db1f1d554ac3b3589a31bb4e3dc8cf3641fa26e4bbe72d0ecffc38caf
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
