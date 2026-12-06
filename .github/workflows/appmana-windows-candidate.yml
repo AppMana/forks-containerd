@@ -11,6 +11,7 @@ env:
   VERSION: v2.3.6-appmana.post.6
 jobs:
   version:
+    if: ${{ !startsWith(github.ref_name, 'bench/') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -244,6 +245,78 @@ jobs:
           foreach ($name in $skipped) {
             if ($skip -notcontains $name) { throw "$name was skipped" }
           }
+  writable-volume-bench:
+    if: ${{ startsWith(github.ref_name, 'bench/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        mode: [ntfs-diff, refs-diff, refs-host-clone, cimfs, rootfs]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/repro
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .github/repro/windows-writable-volume/go.mod
+          cache: false
+      - name: Fetch the Nano Server base layer by digest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $build = [Environment]::OSVersion.Version.Build
+          $image = if ($build -ge 26100) { 'sha256:5c42e42b31816a3a7619cb71b4f14353793a47293e198dbde8fe4fce2c8935cb' } else { 'sha256:0b85b25c76e25efeb8e5f772d1d44bc24a54e0a8e4917385bc810a847952cdea' }
+          $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          $registry = 'https://mcr.microsoft.com/v2/windows/nanoserver'
+          $manifest = Invoke-RestMethod -Headers @{Accept = $accept} "$registry/manifests/$image"
+          if ($manifest.manifests) {
+            $digest = ($manifest.manifests | Where-Object { $_.platform.os -eq 'windows' -and $_.platform.architecture -eq 'amd64' } | Select-Object -First 1).digest
+            $manifest = Invoke-RestMethod -Headers @{Accept = $accept} "$registry/manifests/$digest"
+          }
+          if (@($manifest.layers).Count -ne 1) { throw "expected one Nano Server base layer, got $(@($manifest.layers).Count)" }
+          $layer = $manifest.layers[0].digest
+          $blob = Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'
+          Invoke-WebRequest "$registry/blobs/$layer" -OutFile $blob
+          if (('sha256:' + (Get-FileHash $blob -Algorithm SHA256).Hash.ToLowerInvariant()) -ne $layer) { throw "digest mismatch for $layer" }
+          "layer $layer"
+      - name: Describe the runner
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, TotalVisibleMemorySize
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' | Format-List CurrentBuild, UBR
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors
+          Get-PhysicalDisk | Format-Table -AutoSize DeviceId, FriendlyName, MediaType, BusType, Size
+          Get-Volume | Where-Object DriveLetter | Format-Table -AutoSize DriveLetter, FileSystem, Size, SizeRemaining
+          Get-CimInstance Win32_SystemDriver -Filter "Name='ReFS'" | Format-List Name, State, StartMode
+          (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\ReFS).Start
+      - name: Measure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'windows-writable-volume.exe'
+          go -C .github/repro/windows-writable-volume build -o $exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $drive = (Get-Volume | Where-Object { $_.DriveLetter -in 'C', 'D' } | Sort-Object SizeRemaining -Descending | Select-Object -First 1).DriveLetter
+          "host volume VHDX on ${drive}:"
+          $mode = '${{ matrix.mode }}'
+          $runArgs = if ($mode -eq 'rootfs') { @('-mode', 'rootfs') } else { @('-mode', 'bench', '-candidate', $mode) }
+          $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
+            '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $exe @runArgs
+          $code = $LASTEXITCODE
+          Get-CimInstance Win32_SystemDriver -Filter "Name='ReFS'" | Format-List Name, State, StartMode
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: writable-volume-${{ matrix.os }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/results.json
+          if-no-files-found: warn
   linux:
     needs: version
     runs-on: ubuntu-24.04
