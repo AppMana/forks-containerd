@@ -41,7 +41,7 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 	dir := host.dir
 
 	legacy := filepath.Join(dir, "legacy", "nanoserver")
-	t := time.Now()
+	t := now()
 	r, err := openGzip(c.layer)
 	if err != nil {
 		return err
@@ -51,7 +51,7 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 	if err != nil {
 		return fmt.Errorf("import the legacy layer: %w", err)
 	}
-	rec.ms("rootfs.prepare.legacy_layer", time.Since(t))
+	rec.ms("rootfs.prepare.legacy_layer", since(t))
 	id, err := hcsshim.NameToGuid(filepath.Base(legacy))
 	if err != nil {
 		return err
@@ -82,12 +82,12 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 			rec.err("rootfs.wcifs.setup", err)
 			return
 		}
-		runContainer(rec, "rootfs.wcifs", vol, filepath.Join(di.HomeDir, sid), legacyLayers)
+		runContainer(rec, "rootfs.wcifs", strings.TrimSuffix(vol, `\`)+`\`, filepath.Join(di.HomeDir, sid), legacyLayers)
 	}()
 
 	// UnionFS over a forked CIM, as the cimfs snapshotter and MountScratch do.
+	cim := filepath.Join(dir, "cim", "cims", "base.cim")
 	func() {
-		cim := filepath.Join(dir, "cim", "cims", "base.cim")
 		os.MkdirAll(filepath.Dir(cim), 0o755)
 		r, err := openGzip(c.layer)
 		if err != nil {
@@ -142,16 +142,37 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 		return err
 	}
 	b := &vhdxBackend{dir: filepath.Join(dir, "vhdx"), guestFS: "NTFS", base: base}
+	var cimLayers []hcsshim.Layer
+	roTarget := filepath.Join(dir, "cim", "ro")
+	if _, err := ocicim.MountReadOnly(ctx, cim, roTarget); err != nil {
+		rec.err("rootfs.cim_read_only_mount", err)
+	} else {
+		defer ocicim.Unmount(ctx, roTarget)
+		raw, _ := os.ReadFile(roTarget + ":hcsshim.cim-mount")
+		var m cimMountRecord
+		json.Unmarshal(raw, &m)
+		cimLayers = []hcsshim.Layer{{ID: strings.TrimSuffix(strings.TrimPrefix(m.Volume, `\\?\Volume{`), `}\`), Path: m.Volume}}
+	}
 	for _, v := range []struct {
-		name   string
-		layers []hcsshim.Layer
-	}{{"vhdx_legacy_layers", legacyLayers}, {"vhdx_no_layers", nil}} {
+		name        string
+		layers      []hcsshim.Layer
+		layerFolder bool
+	}{
+		{"vhdx_legacy_layers", legacyLayers, true},
+		{"vhdx_legacy_layers_no_layer_folder", legacyLayers, false},
+		{"vhdx_cim_layers", cimLayers, true},
+		{"vhdx_no_layers", nil, true},
+	} {
 		p, _, err := b.newPod(ctx, v.name)
 		if err != nil {
 			rec.err("rootfs."+v.name+".setup", err)
 			continue
 		}
-		runContainer(rec, "rootfs."+v.name, p.root, p.dir, v.layers)
+		folder := ""
+		if v.layerFolder {
+			folder = p.dir
+		}
+		runContainer(rec, "rootfs."+v.name, p.root, folder, v.layers)
 		m, err := os.ReadFile(p.root + "marker.txt")
 		rec.set("rootfs."+v.name+".marker_on_pod_volume", fmt.Sprintf("%q %v", m, err))
 		b.removePod(ctx, p)
@@ -175,21 +196,21 @@ func runContainer(rec *recorder, key, volume, layerFolder string, layers []hcssh
 		HostName:                    "bench",
 		TerminateOnLastHandleClosed: true,
 	}
-	t := time.Now()
+	t := now()
 	ctr, err := hcsshim.CreateContainer(id, cfg)
 	rec.err(key+".create", err)
 	if err != nil {
 		return
 	}
 	defer ctr.Close()
-	rec.ms(key+".create", time.Since(t))
-	t = time.Now()
+	rec.ms(key+".create", since(t))
+	t = now()
 	err = ctr.Start()
 	rec.err(key+".start", err)
 	if err != nil {
 		return
 	}
-	rec.ms(key+".start", time.Since(t))
+	rec.ms(key+".start", since(t))
 	for i, cmd := range rootfsCommands {
 		out, code, err := runProcess(ctr, cmd)
 		rec.set(fmt.Sprintf("%s.cmd%d", key, i), map[string]any{"command": cmd, "exit": code, "output": out, "error": fmt.Sprint(err)})

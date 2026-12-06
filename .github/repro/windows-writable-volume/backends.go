@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,6 +38,15 @@ type pod struct {
 }
 
 func (p *pod) file() string { return p.root + dataDir + `\` + dataFile }
+
+type progressKey struct{}
+
+// progress records the phase a pod is in, for the concurrency watchdog.
+func progress(ctx context.Context, name string) {
+	if v, ok := ctx.Value(progressKey{}).(*atomic.Value); ok {
+		v.Store(name)
+	}
+}
 
 type phase struct {
 	name string
@@ -75,22 +85,23 @@ func (b *vhdxBackend) prepare(ctx context.Context, s *session) error {
 }
 
 func (b *vhdxBackend) newPod(ctx context.Context, name string) (*pod, []phase, error) {
-	return b.newPodFlags(name, 0)
+	return b.newPodFlags(ctx, name, 0)
 }
 
-func (b *vhdxBackend) newPodFlags(name string, flags vhd.AttachVirtualDiskFlag) (*pod, []phase, error) {
+func (b *vhdxBackend) newPodFlags(ctx context.Context, name string, flags vhd.AttachVirtualDiskFlag) (*pod, []phase, error) {
 	p := &pod{name: name, dir: filepath.Join(b.dir, "pods", name)}
 	if err := os.MkdirAll(p.dir, 0o755); err != nil {
 		return nil, nil, err
 	}
 	p.backing = filepath.Join(p.dir, "volume.vhdx")
 	var phases []phase
-	t := time.Now()
+	t := now()
 	if b.clone {
+		progress(ctx, "clone_file")
 		if err := cloneFile(b.base, p.backing); err != nil {
 			return nil, phases, err
 		}
-		phases = append(phases, phase{"clone_file", time.Since(t)})
+		phases = append(phases, phase{"clone_file", since(t)})
 		if err := clearReadOnly(p.backing); err != nil {
 			return nil, phases, err
 		}
@@ -98,50 +109,53 @@ func (b *vhdxBackend) newPodFlags(name string, flags vhd.AttachVirtualDiskFlag) 
 		if err != nil {
 			return nil, phases, err
 		}
-		t = time.Now()
+		t = now()
+		progress(ctx, "set_disk_id")
 		if err := vhd.SetVirtualDiskIdentifier(p.backing, g); err != nil {
 			return nil, phases, err
 		}
-		phases = append(phases, phase{"set_disk_id", time.Since(t)})
+		phases = append(phases, phase{"set_disk_id", since(t)})
 	} else {
+		progress(ctx, "create_child")
 		if err := vhd.CreateDiffVhd(p.backing, b.base, 1); err != nil {
 			return nil, phases, err
 		}
-		phases = append(phases, phase{"create_child", time.Since(t)})
+		phases = append(phases, phase{"create_child", since(t)})
 	}
-	a, err := attachDisk(p.backing, flags, true)
+	a, err := attachDiskCtx(ctx, p.backing, flags, true)
 	if err != nil {
 		return nil, phases, err
 	}
 	phases = append(phases, phase{"open", a.open}, phase{"attach", a.attach}, phase{"volume_path", a.locate})
 	p.disk, p.root, p.volume = a, a.volume, a.volume
 	p.mount = filepath.Join(p.dir, "mnt")
-	t = time.Now()
+	t = now()
+	progress(ctx, "mount_dir")
 	if err := setMountPoint(p.mount, a.volume); err != nil {
 		a.detach()
 		return nil, phases, fmt.Errorf("mount %s at %s: %w", a.volume, p.mount, err)
 	}
-	phases = append(phases, phase{"mount_dir", time.Since(t)})
+	phases = append(phases, phase{"mount_dir", since(t)})
 	return p, phases, nil
 }
 
 func (b *vhdxBackend) removePod(ctx context.Context, p *pod) ([]phase, error) {
 	var phases []phase
-	t := time.Now()
+	t := now()
 	if err := deleteMountPoint(p.mount); err != nil {
 		return phases, err
 	}
-	phases = append(phases, phase{"unmount_dir", time.Since(t)})
-	t = time.Now()
+	phases = append(phases, phase{"unmount_dir", since(t)})
+	t = now()
 	if err := p.disk.detach(); err != nil {
 		return phases, err
 	}
-	phases = append(phases, phase{"detach", time.Since(t)})
-	t = time.Now()
+	phases = append(phases, phase{"detach", since(t)})
+	t = now()
 	if err := os.Remove(p.backing); err != nil {
 		return phases, err
 	}
-	phases = append(phases, phase{"delete", time.Since(t)})
+	phases = append(phases, phase{"delete", since(t)})
 	return phases, os.RemoveAll(p.dir)
 }
 
@@ -149,7 +163,7 @@ func (b *vhdxBackend) rebootSim(ctx context.Context, s *session) error {
 	rec := s.rec
 	// Without ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME, closing the last
 	// handle detaches the disk.
-	pa, _, err := b.newPodFlags("reboot-a", 0)
+	pa, _, err := b.newPodFlags(ctx, "reboot-a", 0)
 	if err != nil {
 		return err
 	}
@@ -162,7 +176,7 @@ func (b *vhdxBackend) rebootSim(ctx context.Context, s *session) error {
 
 	// With it, the disk outlives the handle. Detach it without any cleanup, as
 	// a host restart would, and attach the same child again.
-	p, _, err := b.newPodFlags("reboot-b", vhd.AttachVirtualDiskFlagPermanentLifetime)
+	p, _, err := b.newPodFlags(ctx, "reboot-b", vhd.AttachVirtualDiskFlagPermanentLifetime)
 	if err != nil {
 		return err
 	}
@@ -179,21 +193,21 @@ func (b *vhdxBackend) rebootSim(ctx context.Context, s *session) error {
 	syscall.CloseHandle(p.disk.handle)
 	_, statErr = os.Stat(p.root)
 	rec.set("reboot.permanent.volume_survives_handle_close", statErr == nil)
-	t := time.Now()
+	t := now()
 	derr := detachPath(p.backing)
 	rec.err("reboot.permanent.detach_from_new_handle", derr)
-	rec.ms("reboot.permanent.detach", time.Since(t))
+	rec.ms("reboot.permanent.detach", since(t))
 	_, statErr = os.Stat(p.root)
 	rec.set("reboot.permanent.volume_gone_after_detach", statErr != nil)
 	_, dirErr := os.ReadDir(p.mount)
 	rec.set("reboot.mount_dir_while_detached", fmt.Sprint(dirErr))
-	t = time.Now()
+	t = now()
 	a, err := attachDisk(p.backing, vhd.AttachVirtualDiskFlagPermanentLifetime, true)
 	if err != nil {
 		rec.err("reboot.reattach", err)
 		return err
 	}
-	rec.ms("reboot.reattach", time.Since(t))
+	rec.ms("reboot.reattach", since(t))
 	rec.set("reboot.reattach.same_volume_guid", a.volume == p.root)
 	m, err := os.ReadFile(a.volume + "marker.txt")
 	rec.set("reboot.reattach.marker", fmt.Sprintf("%q %v", m, err))
@@ -215,20 +229,14 @@ func (b *vhdxBackend) gc(ctx context.Context, s *session) error {
 	if err := clearReadOnly(b.base); err != nil {
 		return err
 	}
-	removed, reclaimed, rerr := tryRemove(s, b.base)
-	rec.set("gc.delete_base_while_pod_attached", map[string]any{"removed": removed, "reclaimed_bytes": reclaimed, "error": fmt.Sprint(rerr), "errno": errnoOf(rerr)})
+	rerr := s.reclaimed("gc.delete_base_while_pod_attached", func() error { return os.Remove(b.base) })
+	rec.err("gc.delete_base_while_pod_attached.result", rerr)
 	if _, err := os.Stat(b.base); err == nil {
 		deleteMountPoint(p.mount)
 		if err := p.disk.detach(); err != nil {
 			return err
 		}
-		free0, _ := freeBytes(b.dir)
-		t := time.Now()
-		rec.err("gc.delete_base_with_detached_pod_file", os.Remove(b.base))
-		rec.ms("gc.delete_base", time.Since(t))
-		s.flushAll("")
-		free1, _ := freeBytes(b.dir)
-		rec.set("gc.delete_base.reclaimed_bytes", int64(free1)-int64(free0))
+		rec.err("gc.delete_base_with_detached_pod_file.result", s.reclaimed("gc.delete_base_with_detached_pod_file", func() error { return os.Remove(b.base) }))
 		_, aerr := attachDisk(p.backing, 0, true)
 		rec.err("gc.attach_pod_after_base_deleted", aerr)
 	} else {
@@ -242,22 +250,7 @@ func (b *vhdxBackend) gc(ctx context.Context, s *session) error {
 			return err
 		}
 	}
-	free0, _ := freeBytes(b.dir)
-	t := time.Now()
-	err = os.Remove(p.backing)
-	rec.ms("gc.delete_last_pod_file", time.Since(t))
-	s.flushAll("")
-	free1, _ := freeBytes(b.dir)
-	rec.set("gc.delete_last_pod_file.reclaimed_bytes", int64(free1)-int64(free0))
-	return err
-}
-
-func tryRemove(s *session, path string) (bool, int64, error) {
-	free0, _ := freeBytes(filepath.Dir(path))
-	err := os.Remove(path)
-	s.flushAll("")
-	free1, _ := freeBytes(filepath.Dir(path))
-	return err == nil, int64(free1) - int64(free0), err
+	return s.reclaimed("gc.delete_last_pod_file", func() error { return os.Remove(p.backing) })
 }
 
 // cimBackend is the production path: forked layer CIMs, and per pod a copy
@@ -281,8 +274,8 @@ func (b *cimBackend) prepare(ctx context.Context, s *session) error {
 	}
 	b.baseCim = filepath.Join(cims, "base.cim")
 	b.dataCim = filepath.Join(cims, "data.cim")
-	total := time.Now()
-	t := time.Now()
+	total := now()
+	t := now()
 	r, err := openGzip(b.layer)
 	if err != nil {
 		return err
@@ -292,20 +285,20 @@ func (b *cimBackend) prepare(ctx context.Context, s *session) error {
 	if err != nil {
 		return fmt.Errorf("import the base layer CIM: %w", err)
 	}
-	rec.ms("prepare.cim.import.nanoserver", time.Since(t))
-	t = time.Now()
+	rec.ms("prepare.cim.import.nanoserver", since(t))
+	t = now()
 	dr := dataLayer(b.size)
 	_, err = ocicim.ImportCimLayerFromTar(ctx, dr, filepath.Join(layers, "data"), b.dataCim, []string{filepath.Join(layers, "base")}, []string{b.baseCim})
 	dr.Close()
 	if err != nil {
 		return fmt.Errorf("import the data layer CIM: %w", err)
 	}
-	rec.ms("prepare.cim.import.data", time.Since(t))
-	rec.ms("prepare.cim.total", time.Since(total))
+	rec.ms("prepare.cim.import.data", since(t))
+	rec.ms("prepare.cim.total", since(total))
 	rec.set("prepare.cim.file_bytes", dirBytes(filepath.Join(b.dir, "image")))
 
 	// The cimfs snapshotter's one-time scratch template, made as it makes it.
-	t = time.Now()
+	t = now()
 	scratch := filepath.Join(b.dir, "scratch")
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
 		return err
@@ -325,7 +318,7 @@ func (b *cimBackend) prepare(ctx context.Context, s *session) error {
 	if err := vhd.CreateDiffVhd(b.template, baseVHD, 1<<20); err != nil {
 		return err
 	}
-	rec.ms("prepare.scratch_template_once_per_node", time.Since(t))
+	rec.ms("prepare.scratch_template_once_per_node", since(t))
 	rec.set("prepare.scratch_template.file_bytes", fileSize(b.template))
 	if sz, err := virtualDiskSize(b.template); err == nil {
 		rec.set("prepare.scratch_template.vhdx", sz)
@@ -341,33 +334,35 @@ func (b *cimBackend) newPod(ctx context.Context, name string) (*pod, []phase, er
 	p.backing = filepath.Join(p.dir, "sandbox.vhdx")
 	p.mount = filepath.Join(p.dir, "mnt")
 	var phases []phase
-	t := time.Now()
+	t := now()
+	progress(ctx, "copy_scratch")
 	if err := copyFile(b.template, p.backing); err != nil {
 		return nil, phases, err
 	}
-	phases = append(phases, phase{"copy_scratch", time.Since(t)})
-	t = time.Now()
+	phases = append(phases, phase{"copy_scratch", since(t)})
+	t = now()
+	progress(ctx, "mount_scratch")
 	root, err := ocicim.MountScratch(ctx, p.dir, b.dataCim, p.mount)
 	if err != nil {
 		return nil, phases, err
 	}
-	phases = append(phases, phase{"mount_scratch", time.Since(t)})
+	phases = append(phases, phase{"mount_scratch", since(t)})
 	p.root, p.volume = root, root
 	return p, phases, nil
 }
 
 func (b *cimBackend) removePod(ctx context.Context, p *pod) ([]phase, error) {
 	var phases []phase
-	t := time.Now()
+	t := now()
 	if err := ocicim.Unmount(ctx, p.mount); err != nil {
 		return phases, err
 	}
-	phases = append(phases, phase{"unmount", time.Since(t)})
-	t = time.Now()
+	phases = append(phases, phase{"unmount", since(t)})
+	t = now()
 	if err := os.RemoveAll(p.dir); err != nil {
 		return phases, err
 	}
-	phases = append(phases, phase{"delete", time.Since(t)})
+	phases = append(phases, phase{"delete", since(t)})
 	return phases, nil
 }
 
@@ -403,21 +398,21 @@ func (b *cimBackend) rebootSim(ctx context.Context, s *session) error {
 	}
 	// Take the volumes down without the cleanup Unmount does, as a host
 	// restart would.
-	t := time.Now()
+	t := now()
 	rec.err("reboot.detach_unionfs", computestorage.DetachOverlayFilter(ctx, r.ScratchMount, "UnionFS"))
 	rec.err("reboot.deactivate_scratch", hcsshim.DeactivateLayer(hcsshim.DriverInfo{HomeDir: filepath.Dir(r.Scratch)}, filepath.Base(r.Scratch)))
 	rec.err("reboot.unmount_cim", cimfs.Unmount(r.Volume))
-	rec.ms("reboot.teardown_without_cleanup", time.Since(t))
+	rec.ms("reboot.teardown_without_cleanup", since(t))
 	_, statErr := os.Stat(p.root)
 	rec.set("reboot.volume_gone", statErr != nil)
-	t = time.Now()
+	t = now()
 	rec.err("reboot.unmount_record", ocicim.Unmount(ctx, p.mount))
 	root, err := ocicim.MountScratch(ctx, p.dir, b.dataCim, p.mount)
 	if err != nil {
 		rec.err("reboot.reattach", err)
 		return err
 	}
-	rec.ms("reboot.reattach", time.Since(t))
+	rec.ms("reboot.reattach", since(t))
 	m, err := os.ReadFile(root + "marker.txt")
 	rec.set("reboot.reattach.marker", fmt.Sprintf("%q %v", m, err))
 	got, err := readAt(root+dataDir+`\`+dataFile, 768<<20, 4096)
@@ -436,15 +431,9 @@ func (b *cimBackend) gc(ctx context.Context, s *session) error {
 	if _, err := b.removePod(ctx, p); err != nil {
 		return err
 	}
-	s.flushAll("")
-	free0, _ := freeBytes(b.dir)
-	t := time.Now()
-	err = errors.Join(cimfs.DestroyCim(ctx, b.dataCim), cimfs.DestroyCim(ctx, b.baseCim), os.RemoveAll(filepath.Join(b.dir, "image")))
-	rec.ms("gc.delete_image", time.Since(t))
-	rec.err("gc.delete_image.result", err)
-	s.flushAll("")
-	free1, _ := freeBytes(b.dir)
-	rec.set("gc.delete_image.reclaimed_bytes", int64(free1)-int64(free0))
+	rec.err("gc.delete_image.result", s.reclaimed("gc.delete_image", func() error {
+		return errors.Join(cimfs.DestroyCim(ctx, b.dataCim), cimfs.DestroyCim(ctx, b.baseCim), os.RemoveAll(filepath.Join(b.dir, "image")))
+	}))
 	return nil
 }
 
@@ -476,7 +465,7 @@ func dirBytes(dir string) int64 {
 
 // concurrency creates n pods at once from one image, checks each reads the
 // image, and then removes them all at once.
-func concurrency(ctx context.Context, s *session, b backend, n int) {
+func concurrency(ctx context.Context, s *session, b backend, n int, stall time.Duration) bool {
 	key := fmt.Sprintf("concurrency.%d", n)
 	type res struct {
 		p      *pod
@@ -485,33 +474,52 @@ func concurrency(ctx context.Context, s *session, b backend, n int) {
 		err    error
 	}
 	out := make([]res, n)
+	state := make([]atomic.Value, n)
+	finished := make([]atomic.Bool, n)
 	want := dataPrefix(4096)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range n {
+		state[i].Store("waiting")
 		wg.Go(func() {
 			<-start
-			t := time.Now()
-			p, ph, err := b.newPod(ctx, fmt.Sprintf("c%d-%03d", n, i))
+			pctx := context.WithValue(ctx, progressKey{}, &state[i])
+			t := now()
+			p, ph, err := b.newPod(pctx, fmt.Sprintf("c%d-%03d", n, i))
 			if err == nil {
+				progress(pctx, "read_check")
 				var got []byte
 				if got, err = readAt(p.file(), 0, 4096); err == nil && !bytes.Equal(got, want) {
 					err = errors.New("image file contents differ")
 				}
 			}
-			out[i] = res{p, ph, time.Since(t), err}
+			out[i] = res{p, ph, since(t), err}
+			finished[i].Store(true)
 		})
 	}
-	t := time.Now()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	t := now()
 	close(start)
-	wg.Wait()
-	s.rec.ms(key+".create_wall", time.Since(t))
+	stalled := false
+	select {
+	case <-done:
+	case <-time.After(stall):
+		stalled = true
+	}
+	s.rec.ms(key+".create_wall", since(t))
 	phases := map[string][]time.Duration{}
 	var totals []time.Duration
 	failures := map[string]int{}
 	volumes := map[string]bool{}
+	stuck := map[string]int{}
 	ok := 0
-	for _, r := range out {
+	for i := range out {
+		if !finished[i].Load() {
+			stuck[state[i].Load().(string)]++
+			continue
+		}
+		r := out[i]
 		for _, ph := range r.phases {
 			phases[ph.name] = append(phases[ph.name], ph.d)
 		}
@@ -526,15 +534,22 @@ func concurrency(ctx context.Context, s *session, b backend, n int) {
 	s.rec.set(key+".ok", ok)
 	s.rec.set(key+".distinct_volumes", len(volumes))
 	s.rec.set(key+".failures", failures)
+	if stalled {
+		s.rec.set(key+".stalled_after_ms", ms(stall))
+		s.rec.set(key+".stuck_in_phase", stuck)
+	}
 	s.rec.set(key+".per_pod_total", summarize(totals))
 	for name, ds := range phases {
 		s.rec.set(key+".phase."+name, summarize(ds))
+	}
+	if stalled {
+		return false
 	}
 	var rwg sync.WaitGroup
 	rphases := map[string][]time.Duration{}
 	rfail := map[string]int{}
 	var mu sync.Mutex
-	t = time.Now()
+	t = now()
 	for _, r := range out {
 		if r.p == nil {
 			continue
@@ -552,9 +567,10 @@ func concurrency(ctx context.Context, s *session, b backend, n int) {
 		})
 	}
 	rwg.Wait()
-	s.rec.ms(key+".remove_wall", time.Since(t))
+	s.rec.ms(key+".remove_wall", since(t))
 	s.rec.set(key+".remove_failures", rfail)
 	for name, ds := range rphases {
 		s.rec.set(key+".remove_phase."+name, summarize(ds))
 	}
+	return true
 }

@@ -170,22 +170,23 @@ func runBench(ctx context.Context, c config, rec *recorder) error {
 		}
 	}
 
-	s.flushAll("")
-	free0, _ := freeBytes(host.dir)
-	backing := fileSize(p.backing)
-	rp, err := b.removePod(ctx, p)
+	rec.set("pod.remove.backing_file_bytes", fileSize(p.backing))
+	var rp []phase
+	err = s.reclaimed("pod.remove", func() error {
+		var err error
+		rp, err = b.removePod(ctx, p)
+		return err
+	})
 	for _, ph := range rp {
 		rec.ms("pod.remove.phase."+ph.name, ph.d)
 	}
 	rec.err("pod.remove.result", err)
-	s.flushAll("")
-	free1, _ := freeBytes(host.dir)
-	rec.set("pod.remove.backing_file_bytes", backing)
-	rec.set("pod.remove.reclaimed_bytes", int64(free1)-int64(free0))
 
 	rec.err("reboot.result", b.rebootSim(ctx, s))
 	for _, n := range c.concurrency {
-		concurrency(ctx, s, b, n)
+		if !concurrency(ctx, s, b, n, 10*time.Minute) {
+			break
+		}
 	}
 	rec.err("gc.result", b.gc(ctx, s))
 	return nil

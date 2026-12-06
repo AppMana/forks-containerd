@@ -294,6 +294,7 @@ jobs:
           Get-CimInstance Win32_SystemDriver -Filter "Name='ReFS'" | Format-List Name, State, StartMode
           (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\ReFS).Start
       - name: Measure
+        timeout-minutes: 100
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

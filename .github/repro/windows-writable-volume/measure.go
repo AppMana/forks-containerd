@@ -86,6 +86,7 @@ type counters struct {
 	hostVol   diskPerformance
 	guestVol  diskPerformance
 	guestErr  error
+	guestSrc  string
 	backing   int64
 	backAlloc int64
 	free      uint64
@@ -101,7 +102,7 @@ func (s *session) snapshot(guestVolume, backing string) (counters, error) {
 		return c, err
 	}
 	if guestVolume != "" {
-		c.guestVol, c.guestErr = deviceCounters(guestVolume)
+		c.guestVol, c.guestSrc, c.guestErr = guestCounters(guestVolume)
 	}
 	c.backing = fileSize(backing)
 	c.backAlloc = allocatedSize(backing)
@@ -121,9 +122,10 @@ func delta(a, b counters) map[string]any {
 		"host_free_bytes_consumed":  int64(a.free) - int64(b.free),
 	}
 	if a.guestErr == nil && b.guestErr == nil {
-		m["guest_volume_bytes_written"] = b.guestVol.BytesWritten - a.guestVol.BytesWritten
+		m["guest_bytes_written"] = b.guestVol.BytesWritten - a.guestVol.BytesWritten
+		m["guest_counters"] = b.guestSrc
 	} else {
-		m["guest_volume_counters_error"] = fmt.Sprint(a.guestErr, b.guestErr)
+		m["guest_counters_error"] = fmt.Sprint(a.guestErr, b.guestErr)
 	}
 	return m
 }
@@ -148,9 +150,9 @@ func (s *session) measured(key, guestVolume, backing string, fn func() error) er
 	if err != nil {
 		return err
 	}
-	t := time.Now()
+	t := now()
 	ferr := fn()
-	s.rec.ms(key+".elapsed", time.Since(t))
+	s.rec.ms(key+".elapsed", since(t))
 	if ferr != nil {
 		s.rec.err(key+".result", ferr)
 		return ferr
@@ -182,24 +184,24 @@ func (s *session) partialWrite(key string, p *pod, file string, off int64, seed 
 	rand.NewChaCha8([32]byte{byte(seed), 'w'}).Read(data)
 	var open, write, flush time.Duration
 	err := s.measured(key, p.volume, p.backing, func() error {
-		t := time.Now()
+		t := now()
 		f, err := openFile(file, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ, windows.OPEN_EXISTING,
 			windows.FILE_FLAG_NO_BUFFERING|windows.FILE_FLAG_WRITE_THROUGH)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		open = time.Since(t)
-		t = time.Now()
+		open = since(t)
+		t = now()
 		if _, err := f.WriteAt(data, off); err != nil {
 			return err
 		}
-		write = time.Since(t)
-		t = time.Now()
+		write = since(t)
+		t = now()
 		if err := f.Sync(); err != nil {
 			return err
 		}
-		flush = time.Since(t)
+		flush = since(t)
 		return nil
 	})
 	if err != nil {
@@ -268,18 +270,18 @@ func seqRead(file string, flags uint32, limit time.Duration) (int64, time.Durati
 	defer f.Close()
 	buf := alignedBuffer(1 << 20)
 	var total int64
-	t := time.Now()
-	for time.Since(t) < limit {
+	t := now()
+	for since(t) < limit {
 		n, err := f.ReadAt(buf, total)
 		total += int64(n)
 		if err == io.EOF || n == 0 {
 			break
 		}
 		if err != nil {
-			return total, time.Since(t), err
+			return total, since(t), err
 		}
 	}
-	return total, time.Since(t), nil
+	return total, since(t), nil
 }
 
 func randRead(file string, flags uint32, limit time.Duration) (int, time.Duration, []time.Duration, error) {
@@ -296,14 +298,50 @@ func randRead(file string, flags uint32, limit time.Duration) (int, time.Duratio
 	order := rand.New(rand.NewPCG(7, 11)).Perm(blocks)
 	buf := alignedBuffer(4096)
 	lat := make([]time.Duration, 0, 1<<16)
-	t := time.Now()
+	t := now()
 	ops := 0
-	for ; ops < blocks && time.Since(t) < limit; ops++ {
-		r := time.Now()
+	for ; ops < blocks && since(t) < limit; ops++ {
+		r := now()
 		if _, err := f.ReadAt(buf, int64(order[ops])*4096); err != nil {
-			return ops, time.Since(t), lat, err
+			return ops, since(t), lat, err
 		}
-		lat = append(lat, time.Since(r))
+		lat = append(lat, since(r))
 	}
-	return ops, time.Since(t), lat, nil
+	return ops, since(t), lat, nil
+}
+
+// settledFree flushes the host volume and returns its free bytes once they
+// have not changed across three reads one second apart (ReFS releases freed
+// clusters in the background), or after 120 s. It also returns how long
+// that took and whether the value settled.
+func (s *session) settledFree() (uint64, time.Duration, bool) {
+	t := now()
+	s.flushAll("")
+	last, _ := freeBytes(s.host.dir)
+	same := 0
+	for since(t) < 120*time.Second {
+		time.Sleep(time.Second)
+		s.flushAll("")
+		f, _ := freeBytes(s.host.dir)
+		if f == last {
+			if same++; same == 3 {
+				return f, since(t), true
+			}
+		} else {
+			same = 0
+			last = f
+		}
+	}
+	return last, since(t), false
+}
+
+// reclaimed records the settled free space consumed or released by fn.
+func (s *session) reclaimed(key string, fn func() error) error {
+	free0, _, ok0 := s.settledFree()
+	t := now()
+	err := fn()
+	s.rec.ms(key+".elapsed", since(t))
+	free1, wait, ok1 := s.settledFree()
+	s.rec.set(key+".reclaimed_bytes", map[string]any{"bytes": int64(free1) - int64(free0), "settle_ms": ms(wait), "settled": ok0 && ok1})
+	return err
 }

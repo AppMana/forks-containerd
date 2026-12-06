@@ -92,31 +92,38 @@ type attachedDisk struct {
 // attachDisk opens and attaches a VHDX without a drive letter. With
 // findVolume it also waits for the volume through HcsGetLayerVhdMountPath.
 func attachDisk(path string, flags vhd.AttachVirtualDiskFlag, findVolume bool) (*attachedDisk, error) {
+	return attachDiskCtx(context.Background(), path, flags, findVolume)
+}
+
+func attachDiskCtx(ctx context.Context, path string, flags vhd.AttachVirtualDiskFlag, findVolume bool) (*attachedDisk, error) {
 	a := &attachedDisk{path: path}
-	t := time.Now()
+	progress(ctx, "open")
+	t := now()
 	h, err := vhd.OpenVirtualDiskWithParameters(path, vhd.VirtualDiskAccessNone, vhd.OpenVirtualDiskFlagNone, &vhd.OpenVirtualDiskParameters{Version: 2})
 	if err != nil {
 		return nil, err
 	}
-	a.open = time.Since(t)
-	t = time.Now()
+	a.open = since(t)
+	progress(ctx, "attach")
+	t = now()
 	if err := vhd.AttachVirtualDisk(h, flags|vhd.AttachVirtualDiskFlagNoDriveLetter, &vhd.AttachVirtualDiskParameters{Version: 2}); err != nil {
 		syscall.CloseHandle(h)
 		return nil, err
 	}
-	a.attach = time.Since(t)
+	a.attach = since(t)
 	a.handle = h
 	if a.disk, err = vhd.GetVirtualDiskPhysicalPath(h); err != nil {
 		a.detach()
 		return nil, err
 	}
 	if findVolume {
-		t = time.Now()
+		progress(ctx, "volume_path")
+		t = now()
 		if a.volume, err = computestorage.GetLayerVhdMountPath(context.Background(), windows.Handle(h)); err != nil {
 			a.detach()
 			return nil, err
 		}
-		a.locate = time.Since(t)
+		a.locate = since(t)
 		if !strings.HasSuffix(a.volume, `\`) {
 			a.volume += `\`
 		}
@@ -144,16 +151,16 @@ func detachPath(path string) error {
 // HcsFormatWritableLayerVhd, as hcsshim formats writable layers; ReFS through
 // Format-Volume) and flattens the layers into it.
 func buildBaseVHDX(rec *recorder, key, path, fs string, layers []layerSource) error {
-	total := time.Now()
-	t := time.Now()
+	total := now()
+	t := now()
 	h, err := vhd.CreateVirtualDisk(path, vhd.VirtualDiskAccessNone, vhd.CreateVirtualDiskFlagNone,
 		&vhd.CreateVirtualDiskParameters{Version: 2, Version2: vhd.CreateVersion2{MaximumSize: 16 << 30, BlockSizeInBytes: 1 << 20}})
 	if err != nil {
 		return err
 	}
-	rec.ms(key+".create", time.Since(t))
+	rec.ms(key+".create", since(t))
 	var a *attachedDisk
-	t = time.Now()
+	t = now()
 	if fs == "NTFS" {
 		err = computestorage.FormatWritableLayerVhd(context.Background(), windows.Handle(h))
 		syscall.CloseHandle(h)
@@ -175,18 +182,18 @@ func buildBaseVHDX(rec *recorder, key, path, fs string, layers []layerSource) er
 		if _, err := formatDisk(n, fs); err != nil {
 			return err
 		}
-		tl := time.Now()
+		tl := now()
 		if a.volume, err = computestorage.GetLayerVhdMountPath(context.Background(), windows.Handle(a.handle)); err != nil {
 			return fmt.Errorf("volume of %s after Format-Volume: %w", path, err)
 		}
-		a.locate = time.Since(tl)
+		a.locate = since(tl)
 		if !strings.HasSuffix(a.volume, `\`) {
 			a.volume += `\`
 		}
 	}
-	rec.ms(key+".format_attach", time.Since(t))
+	rec.ms(key+".format_attach", since(t))
 	for _, l := range layers {
-		t = time.Now()
+		t = now()
 		r, err := l.open()
 		if err != nil {
 			return err
@@ -196,22 +203,22 @@ func buildBaseVHDX(rec *recorder, key, path, fs string, layers []layerSource) er
 		if err != nil {
 			return fmt.Errorf("extract %s: %w", l.name, err)
 		}
-		rec.ms(key+".extract."+l.name, time.Since(t))
+		rec.ms(key+".extract."+l.name, since(t))
 		rec.set(key+".extract."+l.name+".entries", n)
 		rec.set(key+".extract."+l.name+".file_bytes", b)
 	}
-	t = time.Now()
+	t = now()
 	if err := flushVolume(a.volume); err != nil {
 		return err
 	}
 	if err := a.detach(); err != nil {
 		return err
 	}
-	rec.ms(key+".flush_detach", time.Since(t))
+	rec.ms(key+".flush_detach", since(t))
 	if err := setReadOnly(path); err != nil {
 		return err
 	}
-	rec.ms(key+".total", time.Since(total))
+	rec.ms(key+".total", since(total))
 	rec.set(key+".file_bytes", fileSize(path))
 	if s, err := virtualDiskSize(path); err == nil {
 		rec.set(key+".vhdx", s)

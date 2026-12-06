@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio/vhd"
@@ -276,4 +277,73 @@ func errnoOf(err error) int {
 		return int(e)
 	}
 	return -1
+}
+
+var (
+	modkernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	procQueryPerformanceCounter   = modkernel32.NewProc("QueryPerformanceCounter")
+	procQueryPerformanceFrequency = modkernel32.NewProc("QueryPerformanceFrequency")
+	qpcFrequency                  = func() int64 {
+		var f int64
+		procQueryPerformanceFrequency.Call(uintptr(unsafe.Pointer(&f)))
+		return f
+	}()
+)
+
+// stamp is a QueryPerformanceCounter reading. The Go runtime's monotonic
+// clock on Windows advances in steps too coarse for sub-millisecond phases.
+type stamp int64
+
+func now() stamp {
+	var c int64
+	procQueryPerformanceCounter.Call(uintptr(unsafe.Pointer(&c)))
+	return stamp(c)
+}
+
+func since(t stamp) time.Duration {
+	ticks := int64(now() - t)
+	return time.Duration(ticks/qpcFrequency*int64(time.Second) + ticks%qpcFrequency*int64(time.Second)/qpcFrequency)
+}
+
+const ioctlVolumeGetVolumeDiskExtents = 0x00560000
+
+// volumeDisk returns \\.\PhysicalDriveN of the single disk under a volume.
+func volumeDisk(volume string) (string, error) {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(strings.TrimSuffix(volume, `\`)), 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(h)
+	var ext struct {
+		Count       uint32
+		_           uint32
+		DiskNumber  uint32
+		_           uint32
+		StartOffset int64
+		Length      int64
+	}
+	var n uint32
+	if err := windows.DeviceIoControl(h, ioctlVolumeGetVolumeDiskExtents, nil, 0, (*byte)(unsafe.Pointer(&ext)), uint32(unsafe.Sizeof(ext)), &n, nil); err != nil {
+		return "", fmt.Errorf("IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS %s: %w", volume, err)
+	}
+	if ext.Count != 1 {
+		return "", fmt.Errorf("%s spans %d disks", volume, ext.Count)
+	}
+	return fmt.Sprintf(`\\.\PhysicalDrive%d`, ext.DiskNumber), nil
+}
+
+// guestCounters reads the counters of a pod's volume, or of its disk where
+// the volume does not keep them.
+func guestCounters(volume string) (diskPerformance, string, error) {
+	p, err := deviceCounters(volume)
+	if err == nil {
+		return p, "volume", nil
+	}
+	disk, derr := volumeDisk(volume)
+	if derr != nil {
+		return p, "", fmt.Errorf("%v; %v", err, derr)
+	}
+	p, err = deviceCounters(disk)
+	return p, "disk " + disk, err
 }
