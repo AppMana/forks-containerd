@@ -454,6 +454,14 @@ type RuntimeConfig struct {
 	// When set to false, checkpoint restore via CreateContainer will be disabled.
 	// Default: false
 	EnableExperimentalRestoreViaCreate bool `toml:"enable_experimental_restore_via_create" json:"enableExperimentalRestoreViaCreate"`
+
+	// ImageVolumeWritableSnapshotter is the snapshotter that holds writable
+	// image volumes on Linux. Each writable volume is an active snapshot of
+	// the image in this snapshotter, so it must clone its parent rather than
+	// copy files up on first write: reflink, btrfs, zfs or devmapper.
+	// Read-only image volumes and container root filesystems keep the
+	// runtime's snapshotter. Windows ignores it.
+	ImageVolumeWritableSnapshotter string `toml:"image_volume_writable_snapshotter" json:"imageVolumeWritableSnapshotter"`
 }
 
 // X509KeyPairStreaming contains the x509 configuration for streaming
