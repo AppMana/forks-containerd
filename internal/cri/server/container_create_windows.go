@@ -35,7 +35,7 @@ func (c *criService) containerSpecOpts(config *runtime.ContainerConfig, imageCon
 func snapshotterOpts(config *runtime.ContainerConfig) ([]snapshots.Opt, error) {
 	var opts []snapshots.Opt
 
-	// TODO: Only set for windows and cimfs snapshotter
+	// TODO: Only set for windows and vhdx snapshotter
 	rootfsSize := config.GetWindows().GetResources().GetRootfsSizeInBytes()
 	if rootfsSize != 0 {
 		labels := map[string]string{

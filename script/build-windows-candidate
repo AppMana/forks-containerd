@@ -7,14 +7,14 @@ version=${1:?usage: build-windows-candidate vVERSION /absolute/new/output-direct
 output=${2:?explicit new output directory required}
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-appmana\.post\.[0-9]+$ ]] || { echo 'Invalid fork release version' >&2; exit 2; }
 [[ "$output" == /* && ! -e "$output" ]] || { echo 'Output must be a new absolute directory' >&2; exit 2; }
-# AppMana's Go: os.RemoveAll removes directories directly under the
-# \\?\Volume{...}\ roots CimFS mounts (golang/go#83710).
+# AppMana's Go: os.RemoveAll removes directories directly under
+# \\?\Volume{...}\ roots, such as the volumes of mounted layers (golang/go#83710).
 go version | grep -qF ' go1.27.4-appmana.1 ' || { echo "Build with AppMana Go go1.27.4-appmana.1, not $(go version)" >&2; exit 2; }
 git diff --exit-code --quiet
 git diff --cached --exit-code --quiet
 revision=$(git rev-parse HEAD)
 # The shim is built from the same hcsshim module containerd links, so both
-# processes share its cross-process cimfs.sys serialization.
+# processes agree on the layer formats and mount types.
 library_version=$(go list -mod=vendor -m -f '{{with .Replace}}{{.Path}}@{{.Version}}{{else}}{{.Path}}@{{.Version}}{{end}}' github.com/Microsoft/hcsshim)
 shim_version=$library_version
 mkdir -p "$output/package/bin"
@@ -29,15 +29,16 @@ go mod download -json github.com/Microsoft/hcsshim > "$output/hcsshim-module.jso
 shim_source=$(jq -er .Dir "$output/hcsshim-module.json")
 go -C "$shim_source" build -mod=readonly -trimpath -o "$output/package/bin/containerd-shim-runhcs-v1.exe" ./cmd/containerd-shim-runhcs-v1
 go test -mod=vendor -c -o "$output/cri-server.test.exe" ./internal/cri/server
-go test -mod=vendor -c -o "$output/cimfs-diff.test.exe" ./plugins/diff/windows
-go test -mod=vendor -c -o "$output/cimfs-snapshotter.test.exe" ./plugins/snapshots/windows
+go test -mod=vendor -c -o "$output/windows-diff.test.exe" ./plugins/diff/windows
+go test -mod=vendor -c -o "$output/vhdx-snapshotter.test.exe" ./plugins/snapshots/vhdx
+go test -mod=vendor -c -o "$output/mount.test.exe" ./core/mount
 go test -mod=vendor -c -o "$output/compression.test.exe" ./pkg/archive/compression
 archive="containerd-${version#v}-windows-amd64.tar.gz"
 tar -czf "$output/$archive" -C "$output/package" bin
 go version -m "$output/package/bin/containerd.exe" "$output/package/bin/containerd-shim-runhcs-v1.exe" > "$output/build-metadata.txt"
 (
   cd "$output"
-  sha256sum "$archive" cri-server.test.exe cimfs-diff.test.exe cimfs-snapshotter.test.exe compression.test.exe package/bin/*.exe > SHA256SUMS
+  sha256sum "$archive" cri-server.test.exe windows-diff.test.exe vhdx-snapshotter.test.exe mount.test.exe compression.test.exe package/bin/*.exe > SHA256SUMS
   printf 'containerd=%s\nrevision=%s\nrunhcs=%s\nhcsshim_library=%s\n' "$version" "$revision" "$shim_version" "$library_version" > provenance.txt
 )
 printf '%s\n' "$output/$archive"

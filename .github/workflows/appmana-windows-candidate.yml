@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # os.RemoveAll in AppMana's Go removes directories directly under the
-      # \\?\Volume{...}\ roots CimFS mounts (golang/go#83710).
+      # \\?\Volume{...}\ roots of mounted layers (golang/go#83710).
       - name: Install AppMana Go
         env:
           GO_VERSION: go1.27.4-appmana.1
@@ -88,14 +88,15 @@ jobs:
           & .\compression.test.exe @compressionArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($t in @(
-              @{exe='cimfs-diff.test.exe'; run='TestCimDiff'},
-              @{exe='cimfs-snapshotter.test.exe'; run='TestCimFSSnapshotter'})) {
-            $cimArgs = @('-test.v', '-test.run', $t.run, '-test.timeout', '10m')
-            $out = & ".\$($t.exe)" @cimArgs 2>&1
+              @{exe='windows-diff.test.exe'; run='TestVHDX'},
+              @{exe='vhdx-snapshotter.test.exe'; run='TestVHDX'},
+              @{exe='mount.test.exe'; run='TestVHDX'})) {
+            $vhdxArgs = @('-test.v', '-test.run', $t.run, '-test.timeout', '20m')
+            $out = & ".\$($t.exe)" @vhdxArgs 2>&1
             $code = $LASTEXITCODE
             $out
             if ($code -ne 0) { exit $code }
-            if ($out -match '--- SKIP') { throw "$($t.exe) skipped CimFS tests on this runner" }
+            if ($out -match '--- SKIP') { throw "$($t.exe) skipped vhdx tests on this runner" }
           }
   vhdx-windows:
     strategy:
