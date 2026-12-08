@@ -102,6 +102,13 @@ func extractLayer(r io.Reader, root string) (entries int, bytes int64, err error
 	return extractLayerHives(r, root, "")
 }
 
+// copyUnlinkable copies the target of a hard link the file system cannot
+// create, counting them in linksCopied.
+var (
+	copyUnlinkable bool
+	linksCopied    int
+)
+
 // extractLayerHives is extractLayer that also writes the layer's Hives/
 // entries, its delta registry hives, as files into hivesDir.
 func extractLayerHives(r io.Reader, root, hivesDir string) (entries int, bytes int64, err error) {
@@ -136,8 +143,15 @@ func extractLayerHives(r io.Reader, root, hivesDir string) (entries int, bytes i
 			if !ok {
 				return entries, bytes, fmt.Errorf("hard link %s to %s outside Files", hdr.Name, hdr.Linkname)
 			}
-			if lerr := windows.CreateHardLink(windows.StringToUTF16Ptr(target), windows.StringToUTF16Ptr(root+strings.ReplaceAll(existing, "/", `\`)), 0); lerr != nil {
-				return entries, bytes, fmt.Errorf("link %s: %w", target, lerr)
+			src := root + strings.ReplaceAll(existing, "/", `\`)
+			if lerr := windows.CreateHardLink(windows.StringToUTF16Ptr(target), windows.StringToUTF16Ptr(src), 0); lerr != nil {
+				if !copyUnlinkable {
+					return entries, bytes, fmt.Errorf("link %s: %w", target, lerr)
+				}
+				if cerr := copyFile(src, target); cerr != nil {
+					return entries, bytes, fmt.Errorf("copy %s for a link the file system refused (%v): %w", target, lerr, cerr)
+				}
+				linksCopied++
 			}
 			hdr, err = tr.Next()
 			continue

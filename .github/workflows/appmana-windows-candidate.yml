@@ -314,6 +314,20 @@ jobs:
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true
           (Get-MpComputerStatus).RealTimeProtectionEnabled
+      - name: Install WinFsp
+        if: matrix.mode == 'winfsp'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } https://api.github.com/repos/winfsp/winfsp/releases/latest
+          $asset = $rel.assets | Where-Object name -like '*.msi' | Select-Object -First 1
+          "WinFsp $($rel.tag_name) $($asset.name)"
+          $msi = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest $asset.browser_download_url -OutFile $msi
+          $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart', 'INSTALLLEVEL=1000' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec exit $($p.ExitCode)" }
+          Get-ChildItem "${env:ProgramFiles(x86)}\WinFsp\bin"
       - name: Allow the container filters on Dev Drives
         if: matrix.host == 'devdrive'
         shell: pwsh
@@ -333,7 +347,7 @@ jobs:
           $drive = (Get-Volume | Where-Object { $_.DriveLetter -in 'C', 'D' } | Sort-Object SizeRemaining -Descending | Select-Object -First 1).DriveLetter
           "host volume VHDX on ${drive}:"
           $mode = '${{ matrix.mode }}'
-          $runArgs = if ($mode -in 'rootfs', 'chain', 'refsoverlay') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
+          $runArgs = if ($mode -in 'rootfs', 'chain', 'refsoverlay', 'winfsp') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
           $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
             '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
           if ('${{ inputs.bench-containers }}' -eq 'true') { $runArgs += @('-containers') }
