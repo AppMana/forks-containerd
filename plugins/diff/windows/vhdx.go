@@ -98,9 +98,47 @@ func (v vhdxDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []m
 	}, opts...)
 }
 
-// Compare is not supported for vhdx layers yet.
-func (v vhdxDiff) Compare(ctx context.Context, lower, upper []mount.Mount, opts ...diff.Opt) (ocispec.Descriptor, error) {
-	return emptyDesc, fmt.Errorf("vhdxDiff compare: %w", errdefs.ErrNotImplemented)
+// Compare writes the changes from the lower vhdx mount, the parent's, to
+// the upper one as a layer. With no lower mount the layer holds all of the
+// upper one.
+func (v vhdxDiff) Compare(ctx context.Context, lower, upper []mount.Mount, opts ...diff.Opt) (d ocispec.Descriptor, err error) {
+	t1 := time.Now()
+	if len(upper) != 1 || upper[0].Type != mount.VHDXMountType || len(lower) > 1 || (len(lower) == 1 && lower[0].Type != mount.VHDXMountType) {
+		return emptyDesc, fmt.Errorf("vhdxDiff does not support these mounts: %w", errdefs.ErrNotImplemented)
+	}
+	var config diff.Config
+	for _, opt := range opts {
+		if err := opt(&config); err != nil {
+			return emptyDesc, err
+		}
+	}
+	if err := winio.EnableProcessPrivileges([]string{winio.SeBackupPrivilege}); err != nil {
+		return emptyDesc, err
+	}
+	write := func(upperRoot, lowerRoot string) error {
+		d, err = writeLayerDiff(ctx, v.store, config, func(w io.Writer) error {
+			return ocivhdx.WriteLayerDiff(ctx, w, upperRoot, lowerRoot, upper[0].Source)
+		})
+		return err
+	}
+	err = mount.WithReadonlyTempMount(ctx, upper, func(upperRoot string) error {
+		if len(lower) == 0 {
+			return write(upperRoot, "")
+		}
+		return mount.WithReadonlyTempMount(ctx, lower, func(lowerRoot string) error {
+			return write(upperRoot, lowerRoot)
+		})
+	})
+	if err != nil {
+		return emptyDesc, err
+	}
+	log.G(ctx).WithFields(log.Fields{
+		"d":     time.Since(t1),
+		"dgst":  d.Digest,
+		"size":  d.Size,
+		"media": d.MediaType,
+	}).Debug("diff created")
+	return d, nil
 }
 
 // applyLayerStream applies the uncompressed layer stream of desc with
