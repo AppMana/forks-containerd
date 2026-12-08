@@ -163,6 +163,20 @@ func (m *Mount) mountVHDX(target string) (retErr error) {
 	return nil
 }
 
+// Mounted reports whether target is bound to a layer this package mounted.
+// The source a mount records is on the bound volume, so a target that a host
+// restart left unbound has none.
+func Mounted(target string) (bool, error) {
+	_, err := os.Lstat(filepath.Clean(target) + ":" + sourceStreamName)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, fmt.Errorf("failed to read the source recorded on %s: %w", target, err)
+}
+
 // ParentLayerPathsFlag is the options flag used to represent the JSON encoded
 // list of parent layers required to use the layer
 const ParentLayerPathsFlag = "parentLayerPaths="
