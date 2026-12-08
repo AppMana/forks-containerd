@@ -90,7 +90,6 @@ func init() {
 	})
 }
 
-
 // cimDiff does filesystem comparison and application
 // for CimFS specific layer diffs.
 type cimDiff struct {

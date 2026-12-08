@@ -347,4 +347,3 @@ func (s *snapshotter) mounts(sn storage.Snapshot) []mount.Mount {
 func (s *snapshotter) Close() error {
 	return s.ms.Close()
 }
-
