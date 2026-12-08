@@ -308,9 +308,9 @@ func runChain(ctx context.Context, c config, rec *recorder) error {
 		return fmt.Errorf("256 volume pods over the 20 layer chain stalled")
 	}
 	if stub, ok := r.stubs[r.imgA.name]; ok {
-		for _, overlay := range []bool{false, true} {
-			cb := &chainRootfsBackend{dir: filepath.Join(r.dir, fmt.Sprintf("conc-rootfs-%v", overlay)), top: top, layers: stub, overlayAPI: overlay}
-			concurrencyPrefix = fmt.Sprintf("rootfs_overlay_api_%v.", overlay)
+		for _, attach := range []string{"unionfs_api", "wcifs_api_files", "prepare_layer"} {
+			cb := &chainRootfsBackend{dir: filepath.Join(r.dir, "conc-rootfs-"+attach), top: top, layers: stub, attach: attach}
+			concurrencyPrefix = "rootfs_" + attach + "."
 			ok := concurrency(ctx, r.s, cb, 256, 10*time.Minute, true)
 			concurrencyPrefix = ""
 			if !ok {
@@ -685,9 +685,10 @@ type chainRootfsBackend struct {
 	dir    string
 	top    string
 	layers []hcsshim.Layer
-	// overlayAPI attaches WCIFS through HcsAttachOverlayFilter instead of
-	// PrepareLayer.
-	overlayAPI bool
+	// attach is prepare_layer (PrepareLayer), unionfs_api (UnionFS through
+	// HcsAttachOverlayFilter over the stub's Files, as hcsshim mounts CIMs)
+	// or wcifs_api_files (WCIFS through the same call over Files).
+	attach string
 }
 
 func (b *chainRootfsBackend) prepare(ctx context.Context, s *session) error   { return nil }
@@ -722,9 +723,12 @@ func (b *chainRootfsBackend) newPod(ctx context.Context, name string) (*pod, []p
 		return nil, phases, err
 	}
 	p.root = strings.TrimSuffix(vol, `\`) + `\`
-	if b.overlayAPI {
-		ld := computestorage.LayerData{Layers: []computestorage.Layer{{Id: b.layers[0].ID, Path: b.layers[0].Path}}}
+	if b.attach != "prepare_layer" {
+		ld := computestorage.LayerData{Layers: []computestorage.Layer{{Id: b.layers[0].ID, Path: filepath.Join(b.layers[0].Path, "Files")}}}
 		ld.FilterType = "WCIFS"
+		if b.attach == "unionfs_api" {
+			ld.FilterType = "UnionFS"
+		}
 		err = computestorage.AttachOverlayFilter(ctx, p.root, ld)
 	} else {
 		err = hcsshim.PrepareLayer(di, name, []string{b.layers[0].Path})
@@ -745,7 +749,9 @@ func (b *chainRootfsBackend) removePod(ctx context.Context, p *pod) ([]phase, er
 	var phases []phase
 	t := now()
 	var err error
-	if b.overlayAPI {
+	if b.attach == "unionfs_api" {
+		err = computestorage.DetachOverlayFilter(ctx, p.root, "UnionFS")
+	} else if b.attach == "wcifs_api_files" {
 		err = computestorage.DetachOverlayFilter(ctx, p.root, "WCIFS")
 	} else {
 		err = hcsshim.UnprepareLayer(di, p.name)
