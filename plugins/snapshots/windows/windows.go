@@ -56,8 +56,8 @@ func init() {
 }
 
 const (
-	// Label to specify that we should make a scratch space for a UtilityVM.
-	uvmScratchLabel = "containerd.io/snapshot/io.microsoft.vm.storage.scratch"
+	// UVMScratchLabel asks for a scratch space for a UtilityVM.
+	UVMScratchLabel = "containerd.io/snapshot/io.microsoft.vm.storage.scratch"
 	// Label to control a containers scratch space size (sandbox.vhdx).
 	//
 	// Deprecated: use rootfsSizeInBytesLabel
@@ -187,13 +187,13 @@ func (s *wcowSnapshotter) createSnapshot(ctx context.Context, kind snapshots.Kin
 			o(&snapshotInfo)
 		}
 
-		sizeInBytes, err := getRequestedScratchSize(ctx, snapshotInfo)
+		sizeInBytes, err := RequestedScratchSize(ctx, snapshotInfo)
 		if err != nil {
 			return err
 		}
 
 		var makeUVMScratch bool
-		if _, ok := snapshotInfo.Labels[uvmScratchLabel]; ok {
+		if _, ok := snapshotInfo.Labels[UVMScratchLabel]; ok {
 			makeUVMScratch = true
 		}
 

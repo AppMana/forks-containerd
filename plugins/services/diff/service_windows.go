@@ -17,6 +17,6 @@
 package diff
 
 var defaultDifferConfig = &config{
-	Order:  []string{"windows", "windows-lcow"},
+	Order:  []string{"windows", "vhdx", "windows-lcow"},
 	SyncFs: false,
 }

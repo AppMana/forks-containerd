@@ -32,11 +32,25 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const sourceStreamName = "containerd.io-source"
+const (
+	sourceStreamName = "containerd.io-source"
+	// typeStreamName records the type of a mount whose type is not
+	// windows-layer.
+	typeStreamName = "containerd.io-type"
+
+	// VHDXMountType is the mount of a layer directory of the vhdx
+	// snapshotter: Source holds a scratch VHDX whose volume holds the whole
+	// image, and the parentLayerPaths option names its parents.
+	VHDXMountType = "vhdx"
+)
 
 // Mount to the provided target.
 func (m *Mount) mount(target string) (retErr error) {
-	if m.Type != "windows-layer" {
+	switch m.Type {
+	case "windows-layer":
+	case VHDXMountType:
+		return m.mountVHDX(target)
+	default:
 		return fmt.Errorf("invalid windows mount type: '%s'", m.Type)
 	}
 
@@ -104,7 +118,48 @@ func (m *Mount) mount(target string) (retErr error) {
 	if err := os.WriteFile(filepath.Clean(target)+":"+sourceStreamName, []byte(m.Source), 0666); err != nil {
 		return fmt.Errorf("failed to record source for layer %s: %w", m.Source, err)
 	}
+	if err := os.Remove(filepath.Clean(target) + ":" + typeStreamName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to clear the type recorded on %s: %w", target, err)
+	}
 
+	return nil
+}
+
+// mountVHDX binds the volume of the snapshot's scratch VHDX to target. The
+// volume holds the image whole, so it needs no filter over the parents.
+func (m *Mount) mountVHDX(target string) (retErr error) {
+	home, layerID := filepath.Split(m.Source)
+	di := hcsshim.DriverInfo{HomeDir: home}
+	if err := hcsshim.ActivateLayer(di, layerID); err != nil {
+		return fmt.Errorf("failed to activate layer %s: %w", m.Source, err)
+	}
+	defer func() {
+		if retErr != nil {
+			if err := hcsshim.DeactivateLayer(di, layerID); err != nil {
+				log.G(context.TODO()).WithError(err).Error("failed to deactivate layer during mount failure cleanup")
+			}
+		}
+	}()
+	volume, err := hcsshim.GetLayerMountPath(di, layerID)
+	if err != nil {
+		return fmt.Errorf("failed to get volume path for layer %s: %w", m.Source, err)
+	}
+	if err := bindfilter.ApplyFileBinding(target, volume, m.ReadOnly()); err != nil {
+		return fmt.Errorf("failed to set volume mount path for layer %s: %w", m.Source, err)
+	}
+	defer func() {
+		if retErr != nil {
+			if err := bindfilter.RemoveFileBinding(target); err != nil {
+				log.G(context.TODO()).WithError(err).Error("failed to remove binding during mount failure cleanup")
+			}
+		}
+	}()
+	if err := os.WriteFile(filepath.Clean(target)+":"+sourceStreamName, []byte(m.Source), 0666); err != nil {
+		return fmt.Errorf("failed to record source for layer %s: %w", m.Source, err)
+	}
+	if err := os.WriteFile(filepath.Clean(target)+":"+typeStreamName, []byte(m.Type), 0666); err != nil {
+		return fmt.Errorf("failed to record type for layer %s: %w", m.Source, err)
+	}
 	return nil
 }
 
@@ -139,6 +194,18 @@ func Unmount(mount string, flags int) error {
 		}
 		layerPath = string(layerPathb)
 	}
+	var mountType string
+	if b, err := os.ReadFile(mount + ":" + typeStreamName); err == nil {
+		mountType = string(b)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to retrieve type of layer %s: %w", mount, err)
+	}
+	if mountType != "" {
+		// The stream is on the mounted volume's root, through the binding.
+		if err := os.Remove(mount + ":" + typeStreamName); err != nil {
+			return fmt.Errorf("failed to clear the type recorded on %s: %w", mount, err)
+		}
+	}
 
 	if err := bindfilter.RemoveFileBinding(mount); err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_FOUND) {
@@ -156,8 +223,10 @@ func Unmount(mount string, flags int) error {
 			}
 		)
 
-		if err := hcsshim.UnprepareLayer(di, layerID); err != nil {
-			return fmt.Errorf("failed to unprepare layer %s: %w", mount, err)
+		if mountType != VHDXMountType {
+			if err := hcsshim.UnprepareLayer(di, layerID); err != nil {
+				return fmt.Errorf("failed to unprepare layer %s: %w", mount, err)
+			}
 		}
 
 		if err := hcsshim.DeactivateLayer(di, layerID); err != nil {

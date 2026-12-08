@@ -249,7 +249,9 @@ func copyScratchDisk(source, dest string) error {
 	return nil
 }
 
-func getRequestedScratchSize(ctx context.Context, snapshotInfo snapshots.Info) (uint64, error) {
+// RequestedScratchSize returns the size a snapshot asks its container scratch
+// to be, in bytes, or 0.
+func RequestedScratchSize(ctx context.Context, snapshotInfo snapshots.Info) (uint64, error) {
 	var sizeInBytes uint64
 	var err error
 	if sizeGBstr, ok := snapshotInfo.Labels[rootfsSizeInGBLabel]; ok {

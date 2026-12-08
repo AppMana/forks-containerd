@@ -44,7 +44,6 @@ import (
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
-	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -91,11 +90,6 @@ func init() {
 	})
 }
 
-// cimApplyFunc is an applier function used when extracting layers into the CimFS format.
-// Using the archive.applyFunc is very limiting for CimFS use cases as it forces you to
-// represent layers as a single string. So for CimFS we skip the archive.Apply call and
-// directly call into the layer writer
-type cimApplyFunc func(context.Context, io.Reader) (int64, error)
 
 // cimDiff does filesystem comparison and application
 // for CimFS specific layer diffs.
@@ -145,7 +139,7 @@ func (c cimDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts []mo
 		return n, err
 	}
 
-	return applyCIMLayerCommon(ctx, desc, c.store, applyFunc, opts...)
+	return applyLayerStream(ctx, desc, c.store, applyFunc, opts...)
 }
 
 // Compare creates a diff between the given mounts and uploads the result
@@ -344,7 +338,7 @@ func (c blockCIMDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts
 		return n, err
 	}
 
-	return applyCIMLayerCommon(ctx, desc, c.store, applyFunc, opts...)
+	return applyLayerStream(ctx, desc, c.store, applyFunc, opts...)
 }
 
 // Compare creates a diff between the given mounts and uploads the result
@@ -352,63 +346,4 @@ func (c blockCIMDiff) Apply(ctx context.Context, desc ocispec.Descriptor, mounts
 func (c blockCIMDiff) Compare(ctx context.Context, lower, upper []mount.Mount, opts ...diff.Opt) (d ocispec.Descriptor, err error) {
 	// support for generating layer diff of cimfs layers will be added later.
 	return emptyDesc, errdefs.ErrNotImplemented
-}
-
-// applyCimFSCommon is a common function used for applying all diffs to a cim layer.
-func applyCIMLayerCommon(ctx context.Context, desc ocispec.Descriptor, store content.Store, applyFunc cimApplyFunc, opts ...diff.ApplyOpt) (_ ocispec.Descriptor, err error) {
-	var config diff.ApplyConfig
-	for _, o := range opts {
-		if err := o(ctx, desc, &config); err != nil {
-			return emptyDesc, fmt.Errorf("failed to apply config opt: %w", err)
-		}
-	}
-
-	t1 := time.Now()
-	defer func() {
-		if err == nil {
-			log.G(ctx).WithFields(log.Fields{
-				"d":      time.Since(t1),
-				"digest": desc.Digest,
-				"size":   desc.Size,
-				"media":  desc.MediaType,
-			}).Debug("diff applied")
-		}
-	}()
-
-	ra, err := store.ReaderAt(ctx, desc)
-	if err != nil {
-		return emptyDesc, fmt.Errorf("failed to get reader from content store: %w", err)
-	}
-	defer ra.Close()
-
-	processor := diff.NewProcessorChain(desc.MediaType, content.NewReader(ra))
-	for {
-		if processor, err = diff.GetProcessor(ctx, processor, config.ProcessorPayloads); err != nil {
-			return emptyDesc, fmt.Errorf("failed to get stream processor for %s: %w", desc.MediaType, err)
-		}
-		if processor.MediaType() == ocispec.MediaTypeImageLayer {
-			break
-		}
-	}
-	defer processor.Close()
-
-	digester := digest.Canonical.Digester()
-	rc := &readCounter{
-		r: io.TeeReader(processor, digester.Hash()),
-	}
-
-	if _, err = applyFunc(ctx, rc); err != nil {
-		return emptyDesc, err
-	}
-
-	// Read any trailing data
-	if _, err := io.Copy(io.Discard, rc); err != nil {
-		return emptyDesc, err
-	}
-
-	return ocispec.Descriptor{
-		MediaType: ocispec.MediaTypeImageLayer,
-		Size:      rc.c,
-		Digest:    digester.Digest(),
-	}, nil
 }
