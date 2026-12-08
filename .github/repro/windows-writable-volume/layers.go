@@ -184,3 +184,48 @@ func extractLayer(r io.Reader, root string) (entries int, bytes int64, err error
 	}
 	return entries, bytes, nil
 }
+
+// baseWithData is the Nano Server base layer with the data directory and
+// file appended, as one base layer: the legacy layer importer needs delta
+// hives in every non-base layer, which a synthetic layer cannot carry.
+func baseWithData(base string, size int64) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		pw.CloseWithError(func() error {
+			r, err := openGzip(base)
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			tw := tar.NewWriter(pw)
+			tr := tar.NewReader(r)
+			for {
+				hdr, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				if err := tw.WriteHeader(hdr); err != nil {
+					return err
+				}
+				if _, err := io.Copy(tw, tr); err != nil {
+					return err
+				}
+			}
+			mt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := tw.WriteHeader(&tar.Header{Name: "Files/" + dataDir + "/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mt, Format: tar.FormatPAX}); err != nil {
+				return err
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: "Files/" + dataDir + "/" + dataFile, Typeflag: tar.TypeReg, Size: size, Mode: 0o644, ModTime: mt, Format: tar.FormatPAX}); err != nil {
+				return err
+			}
+			if _, err := io.CopyN(tw, rand.NewChaCha8(dataSeed), size); err != nil {
+				return err
+			}
+			return tw.Close()
+		}())
+	}()
+	return pr
+}

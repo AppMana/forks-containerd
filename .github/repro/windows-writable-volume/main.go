@@ -40,7 +40,7 @@ func main() {
 	var c config
 	var conc string
 	flag.StringVar(&c.mode, "mode", "bench", "bench or rootfs")
-	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, refs-diff, refs-host-clone, cimfs or wcifs")
+	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, ntfs-chain, refs-diff, refs-host-clone, cimfs or wcifs")
 	flag.StringVar(&c.hostVHDX, "host-vhdx", "", "VHDX file to create for the dedicated host volume")
 	flag.StringVar(&c.host, "host", "vhdx", "vhdx: a dedicated host volume in -host-vhdx; dir: -dir on the volume that holds it")
 	flag.StringVar(&c.hostFS, "host-fs", "", "file system of the dedicated host volume, instead of the candidate's")
@@ -99,6 +99,9 @@ func setup(c config, rec *recorder, fs string) (*hostVolume, error) {
 	if c.host == "dir" {
 		host, err = hostDir(c.dir)
 		fs = host.fs
+	} else if c.host == "devdrive" {
+		fs = "ReFS"
+		host, err = setupHostVolume(c.hostVHDX, c.dir, "DevDrive")
 	} else {
 		host, err = setupHostVolume(c.hostVHDX, c.dir, fs)
 	}
@@ -127,6 +130,8 @@ func runBench(ctx context.Context, c config, rec *recorder) error {
 	switch c.candidate {
 	case "ntfs-diff":
 		b = &vhdxBackend{dir: host.dir, guestFS: "NTFS", layer: c.layer, size: c.size}
+	case "ntfs-chain":
+		b = &vhdxBackend{dir: host.dir, guestFS: "NTFS", chain: true, layer: c.layer, size: c.size}
 	case "refs-diff":
 		b = &vhdxBackend{dir: host.dir, guestFS: "ReFS", layer: c.layer, size: c.size}
 	case "refs-host-clone":

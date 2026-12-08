@@ -4,16 +4,20 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Microsoft/go-winio/vhd"
 	"github.com/Microsoft/hcsshim"
@@ -154,6 +158,9 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 		json.Unmarshal(raw, &m)
 		cimLayers = []hcsshim.Layer{{ID: strings.TrimSuffix(strings.TrimPrefix(m.Volume, `\\?\Volume{`), `}\`), Path: m.Volume}}
 	}
+	etw := filepath.Join(filepath.Dir(c.out), "etw")
+	os.MkdirAll(etw, 0o755)
+	runActivatedVHDX(ctx, rec, b, legacy, legacyLayers, cimLayers, etw)
 	for _, v := range []struct {
 		name        string
 		layers      []hcsshim.Layer
@@ -177,7 +184,9 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 		if v.layerFolder {
 			folder = p.dir
 		}
+		stop := traceStart(rec, etw, v.name)
 		runContainer(rec, "rootfs."+v.name, p.root, folder, v.layers)
+		stop()
 		m, err := os.ReadFile(p.root + "marker.txt")
 		rec.set("rootfs."+v.name+".marker_on_pod_volume", fmt.Sprintf("%q %v", m, err))
 		b.removePod(ctx, p)
@@ -298,4 +307,151 @@ func stopContainer(p *pod) {
 	}
 	p.ctr.Close()
 	p.ctr = nil
+}
+
+// runActivatedVHDX gives HCS a container scratch folder whose sandbox.vhdx is
+// a differencing child of the flattened image VHDX, activated through
+// ActivateLayer as hcsshim activates every scratch, with no filter, with
+// WCIFS over it, and with layers that hold only the base layer's Hives.
+func runActivatedVHDX(ctx context.Context, rec *recorder, b *vhdxBackend, legacy string, legacyLayers, cimLayers []hcsshim.Layer, etw string) {
+	stubs := map[string][]hcsshim.Layer{}
+	for _, withFiles := range []bool{false, true} {
+		name := "hives-only"
+		if withFiles {
+			name = "hives-and-empty-files"
+		}
+		stub := filepath.Join(b.dir, "stub", name)
+		if err := copyTree(filepath.Join(legacy, "Hives"), filepath.Join(stub, "Hives")); err != nil {
+			rec.err("rootfs.stub."+name, err)
+			continue
+		}
+		if withFiles {
+			os.MkdirAll(filepath.Join(stub, "Files"), 0o755)
+		}
+		rec.set("rootfs.stub."+name+".bytes", dirBytes(stub))
+		id, err := hcsshim.NameToGuid(name)
+		if err != nil {
+			rec.err("rootfs.stub."+name, err)
+			continue
+		}
+		stubs[name] = []hcsshim.Layer{{ID: id.ToString(), Path: stub}}
+	}
+	rec.set("rootfs.legacy_layer.bytes", dirBytes(legacy))
+	rec.set("rootfs.legacy_layer.hives_bytes", dirBytes(filepath.Join(legacy, "Hives")))
+	for _, v := range []struct {
+		name   string
+		layers []hcsshim.Layer
+		wcifs  bool
+	}{
+		{"activated_vhdx_legacy_layers", legacyLayers, false},
+		{"activated_vhdx_cim_layers", cimLayers, false},
+		{"activated_vhdx_hives_only_layer", stubs["hives-only"], false},
+		{"activated_vhdx_hives_and_empty_files_layer", stubs["hives-and-empty-files"], false},
+		{"activated_vhdx_no_layers", nil, false},
+		{"activated_vhdx_wcifs_legacy_layers", legacyLayers, true},
+	} {
+		key := "rootfs." + v.name
+		home := filepath.Join(b.dir, "activated")
+		folder := filepath.Join(home, v.name)
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			rec.err(key+".setup", err)
+			continue
+		}
+		sandbox := filepath.Join(folder, "sandbox.vhdx")
+		if err := vhd.CreateDiffVhd(sandbox, b.base, 1); err != nil {
+			rec.err(key+".setup", err)
+			continue
+		}
+		di := hcsshim.DriverInfo{HomeDir: home}
+		t := now()
+		if err := hcsshim.ActivateLayer(di, v.name); err != nil {
+			rec.err(key+".activate", err)
+			continue
+		}
+		rec.ms(key+".activate", since(t))
+		if v.wcifs {
+			var parents []string
+			for _, l := range v.layers {
+				parents = append(parents, l.Path)
+			}
+			if err := hcsshim.PrepareLayer(di, v.name, parents); err != nil {
+				rec.err(key+".prepare", err)
+				hcsshim.DeactivateLayer(di, v.name)
+				continue
+			}
+		}
+		vol, err := hcsshim.GetLayerMountPath(di, v.name)
+		if err != nil {
+			rec.err(key+".mount_path", err)
+		} else {
+			root := strings.TrimSuffix(vol, `\`) + `\`
+			_, statErr := os.Stat(root + `Windows\System32\cmd.exe`)
+			rec.set(key+".image_visible_on_volume", statErr == nil)
+			stop := traceStart(rec, etw, v.name)
+			runContainer(rec, key, root, folder, v.layers)
+			stop()
+			m, err := os.ReadFile(root + "marker.txt")
+			rec.set(key+".marker_on_volume", fmt.Sprintf("%q %v", m, err))
+		}
+		if v.wcifs {
+			hcsshim.UnprepareLayer(di, v.name)
+		}
+		hcsshim.DeactivateLayer(di, v.name)
+		rec.set(key+".sandbox_bytes", fileSize(sandbox))
+	}
+}
+
+// traceStart records HCS and file system ETW events into dir/name.etl until
+// the returned function stops it and converts the trace to CSV.
+func traceStart(rec *recorder, dir, name string) func() {
+	providers := filepath.Join(dir, "providers.txt")
+	// The TraceLogging provider Microsoft.Windows.HyperV.Compute, and
+	// Microsoft-Windows-Kernel-File create, close and operation-end events.
+	os.WriteFile(providers, []byte("{"+traceLoggingID("Microsoft.Windows.HyperV.Compute")+"} 0xffffffffffffffff 0xff\r\n"+
+		"{EDD08927-9CC4-4E65-B970-C2560FB5C289} 0x10f0 0xff\r\n"), 0o644)
+	session := "wwv-" + name
+	etl := filepath.Join(dir, name+".etl")
+	if out, err := exec.Command("logman", "start", session, "-pf", providers, "-o", etl, "-ets", "-bs", "1024", "-nb", "64", "256").CombinedOutput(); err != nil {
+		rec.set("etw."+name+".start", fmt.Sprintf("%v: %s", err, out))
+		return func() {}
+	}
+	return func() {
+		if out, err := exec.Command("logman", "stop", session, "-ets").CombinedOutput(); err != nil {
+			rec.set("etw."+name+".stop", fmt.Sprintf("%v: %s", err, out))
+			return
+		}
+		if out, err := exec.Command("tracerpt", etl, "-o", filepath.Join(dir, name+".csv"), "-of", "CSV", "-y").CombinedOutput(); err != nil {
+			rec.set("etw."+name+".tracerpt", fmt.Sprintf("%v: %s", err, out))
+		}
+	}
+}
+
+// copyTree copies the regular files and directories under src to dst.
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		return copyFile(p, filepath.Join(dst, rel))
+	})
+}
+
+// traceLoggingID is the provider GUID TraceLogging derives from a provider
+// name: SHA-1 over a fixed namespace and the upper-cased UTF-16BE name.
+func traceLoggingID(name string) string {
+	h := sha1.New()
+	h.Write([]byte{0x48, 0x2C, 0x2D, 0xB2, 0xC3, 0x90, 0x47, 0xC8, 0x87, 0xF8, 0x1A, 0x15, 0xBF, 0xC1, 0x30, 0xFB})
+	for _, r := range utf16.Encode([]rune(strings.ToUpper(name))) {
+		h.Write([]byte{byte(r >> 8), byte(r)})
+	}
+	sum := h.Sum(nil)
+	sum[7] = sum[7]&0x0F | 0x50
+	return fmt.Sprintf("%08X-%04X-%04X-%X-%X", binary.LittleEndian.Uint32(sum[0:4]), binary.LittleEndian.Uint16(sum[4:6]), binary.LittleEndian.Uint16(sum[6:8]), sum[8:10], sum[10:16])
 }

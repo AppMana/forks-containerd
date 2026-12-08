@@ -9,7 +9,7 @@ on:
         description: Writable volume bench modes, on bench/ branches
         default: '["ntfs-diff", "refs-diff", "refs-host-clone", "cimfs", "rootfs"]'
       bench-hosts:
-        description: 'Where pod files live: vhdx (dedicated volume of the candidate''s file system), vhdx-refs, vhdx-ntfs, dir (the runner drive itself)'
+        description: 'Where pod files live: vhdx (dedicated volume of the candidate''s file system), vhdx-refs, vhdx-ntfs, devdrive, dir (the runner drive itself)'
         default: '["vhdx"]'
       bench-containers:
         description: Start a process-isolated container on every pod in the concurrency test
@@ -334,18 +334,23 @@ jobs:
             'vhdx-refs' { $runArgs += @('-host-fs', 'ReFS') }
             'vhdx-ntfs' { $runArgs += @('-host-fs', 'NTFS') }
             'dir' { $runArgs += @('-host', 'dir') }
+            'devdrive' { $runArgs += @('-host', 'devdrive') }
             default { throw 'unknown host ${{ matrix.host }}' }
           }
           $PSNativeCommandUseErrorActionPreference = $false
           & $exe @runArgs
           $code = $LASTEXITCODE
           Get-CimInstance Win32_SystemDriver -Filter "Name='ReFS'" | Format-List Name, State, StartMode
+          Get-CimInstance Win32_SystemDriver -Filter "Name='CimFS'" | Format-List Name, State, StartMode
+          if (Test-Path "${drive}:\wwv") { fsutil devdrv query "${drive}:\wwv" }
           exit $code
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: writable-volume-${{ matrix.os }}-${{ matrix.mode }}-${{ matrix.host }}-defender-${{ matrix.defender }}
-          path: ${{ runner.temp }}/results.json*
+          path: |
+            ${{ runner.temp }}/results.json*
+            ${{ runner.temp }}/etw/*.csv
           if-no-files-found: warn
   linux:
     needs: version

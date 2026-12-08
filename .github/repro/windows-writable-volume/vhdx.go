@@ -63,11 +63,15 @@ func setupHostVolume(vhdxPath, dir, fs string) (*hostVolume, error) {
 // formatDisk partitions disk n GPT with one partition that it formats fs,
 // and returns the volume GUID path.
 func formatDisk(n int, fs string) (string, error) {
+	format := "-FileSystem " + fs
+	if fs == "DevDrive" {
+		format = "-DevDrive"
+	}
 	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 Initialize-Disk -Number %[1]d -PartitionStyle GPT
 $p = New-Partition -DiskNumber %[1]d -UseMaximumSize
-$null = Format-Volume -Partition $p -FileSystem %[2]s -Confirm:$false -Force
-(Get-Partition -DiskNumber %[1]d -PartitionNumber $p.PartitionNumber | Get-Volume).Path`, n, fs)
+$null = Format-Volume -Partition $p %[2]s -Confirm:$false -Force
+(Get-Partition -DiskNumber %[1]d -PartitionNumber $p.PartitionNumber | Get-Volume).Path`, n, format)
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("format disk %d %s: %w: %s", n, fs, err, out)
@@ -280,4 +284,50 @@ func hostDir(dir string) (*hostVolume, error) {
 		return nil, err
 	}
 	return hv, nil
+}
+
+// buildChildVHDX creates a differencing VHDX over parent and applies layers
+// to its volume, as a snapshotter that keeps one VHDX per layer would.
+func buildChildVHDX(rec *recorder, key, path, parent string, layers []layerSource) error {
+	total := now()
+	t := now()
+	if err := vhd.CreateDiffVhd(path, parent, 1); err != nil {
+		return err
+	}
+	rec.ms(key+".create", since(t))
+	t = now()
+	a, err := attachDisk(path, 0, true)
+	if err != nil {
+		return err
+	}
+	rec.ms(key+".attach", since(t))
+	for _, l := range layers {
+		t = now()
+		r, err := l.open()
+		if err != nil {
+			return err
+		}
+		n, b, err := extractLayer(r, a.volume)
+		r.Close()
+		if err != nil {
+			return fmt.Errorf("extract %s: %w", l.name, err)
+		}
+		rec.ms(key+".extract."+l.name, since(t))
+		rec.set(key+".extract."+l.name+".entries", n)
+		rec.set(key+".extract."+l.name+".file_bytes", b)
+	}
+	t = now()
+	if err := flushVolume(a.volume); err != nil {
+		return err
+	}
+	if err := a.detach(); err != nil {
+		return err
+	}
+	rec.ms(key+".flush_detach", since(t))
+	if err := setReadOnly(path); err != nil {
+		return err
+	}
+	rec.ms(key+".total", since(total))
+	rec.set(key+".file_bytes", fileSize(path))
+	return nil
 }

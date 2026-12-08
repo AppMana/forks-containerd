@@ -72,10 +72,13 @@ type vhdxBackend struct {
 	dir     string
 	guestFS string
 	clone   bool
-	layer   string
-	size    int64
-	base    string
-	child   string
+	// chain keeps one differencing VHDX per image layer, each over the one
+	// below, instead of one base VHDX holding the flattened image.
+	chain bool
+	layer string
+	size  int64
+	base  string
+	child string
 }
 
 func (b *vhdxBackend) prepare(ctx context.Context, s *session) error {
@@ -83,10 +86,23 @@ func (b *vhdxBackend) prepare(ctx context.Context, s *session) error {
 	if err := os.MkdirAll(filepath.Dir(b.base), 0o755); err != nil {
 		return err
 	}
-	return buildBaseVHDX(s.rec, "prepare.base_vhdx", b.base, b.guestFS, []layerSource{
-		{"nanoserver", func() (io.ReadCloser, error) { return openGzip(b.layer) }},
-		{"data", func() (io.ReadCloser, error) { return dataLayer(b.size), nil }},
-	})
+	nano := layerSource{"nanoserver", func() (io.ReadCloser, error) { return openGzip(b.layer) }}
+	data := layerSource{"data", func() (io.ReadCloser, error) { return dataLayer(b.size), nil }}
+	if !b.chain {
+		return buildBaseVHDX(s.rec, "prepare.base_vhdx", b.base, b.guestFS, []layerSource{nano, data})
+	}
+	total := now()
+	if err := buildBaseVHDX(s.rec, "prepare.layer_vhdx.nanoserver", b.base, b.guestFS, []layerSource{nano}); err != nil {
+		return err
+	}
+	top := filepath.Join(b.dir, "image", "data.vhdx")
+	if err := buildChildVHDX(s.rec, "prepare.layer_vhdx.data", top, b.base, []layerSource{data}); err != nil {
+		return err
+	}
+	s.rec.ms("prepare.layer_vhdx.total", since(total))
+	s.rec.set("prepare.layer_vhdx.file_bytes", dirBytes(filepath.Join(b.dir, "image")))
+	b.base = top
+	return nil
 }
 
 func (b *vhdxBackend) newPod(ctx context.Context, name string) (*pod, []phase, error) {

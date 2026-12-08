@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"github.com/Microsoft/hcsshim"
 	"github.com/Microsoft/hcsshim/pkg/ociwclayer"
+	"golang.org/x/sys/windows"
 )
 
 // wcifsBackend is the windows snapshotter's path, which production runs:
@@ -23,12 +25,12 @@ type wcifsBackend struct {
 	layer string
 	size  int64
 	base  string
-	data  string
 }
 
 // parents are the image's layer folders, highest first, as the windows
-// snapshotter passes them to PrepareLayer.
-func (b *wcifsBackend) parents() []string { return []string{b.data, b.base} }
+// snapshotter passes them to PrepareLayer: one base layer holding Nano
+// Server and the data file.
+func (b *wcifsBackend) parents() []string { return []string{b.base} }
 
 func (b *wcifsBackend) layers() ([]hcsshim.Layer, error) {
 	var out []hcsshim.Layer
@@ -49,29 +51,23 @@ func (b *wcifsBackend) prepare(ctx context.Context, s *session) error {
 		return err
 	}
 	b.base = filepath.Join(layers, "base")
-	b.data = filepath.Join(layers, "data")
 	total := now()
-	t := now()
-	r, err := openGzip(b.layer)
-	if err != nil {
-		return err
-	}
-	_, err = ociwclayer.ImportLayerFromTar(ctx, r, b.base, nil)
+	r := baseWithData(b.layer, b.size)
+	_, err := ociwclayer.ImportLayerFromTar(ctx, r, b.base, nil)
 	r.Close()
 	if err != nil {
-		return fmt.Errorf("import the base layer: %w", err)
+		return fmt.Errorf("import the base layer with the data: %w", err)
 	}
-	rec.ms("prepare.legacy.import.nanoserver", since(t))
-	t = now()
-	dr := dataLayerTar(b.size, true)
-	_, err = ociwclayer.ImportLayerFromTar(ctx, dr, b.data, []string{b.base})
-	dr.Close()
-	if err != nil {
-		return fmt.Errorf("import the data layer: %w", err)
-	}
-	rec.ms("prepare.legacy.import.data", since(t))
 	rec.ms("prepare.legacy.total", since(total))
 	rec.set("prepare.legacy.file_bytes", dirBytes(filepath.Join(b.dir, "image")))
+	// Whether the OS copy engine block-clones within this host volume, as
+	// Windows does on ReFS and Dev Drives from build 26100.
+	src := filepath.Join(b.base, "Files", dataDir, dataFile)
+	dst := filepath.Join(b.dir, "copyfile-probe.bin")
+	if err := s.measured("copyfile_same_volume", "", "", func() error { return copyFileW(src, dst) }); err != nil {
+		rec.err("copyfile_same_volume.error", err)
+	}
+	os.Remove(dst)
 	if _, err := os.Stat(b.template()); err != nil {
 		return fmt.Errorf("the base layer has no scratch template: %w", err)
 	}
@@ -204,8 +200,8 @@ func (b *wcifsBackend) gc(ctx context.Context, s *session) error {
 	if err != nil {
 		return err
 	}
-	rec.err("gc.destroy_layer_while_pod_mounted", hcsshim.DestroyLayer(hcsshim.DriverInfo{HomeDir: filepath.Dir(b.data)}, filepath.Base(b.data)))
-	_, statErr := os.Stat(b.data)
+	rec.err("gc.destroy_layer_while_pod_mounted", hcsshim.DestroyLayer(hcsshim.DriverInfo{HomeDir: filepath.Dir(b.base)}, filepath.Base(b.base)))
+	_, statErr := os.Stat(b.base)
 	rec.set("gc.layer_present_after_destroy_while_mounted", statErr == nil)
 	if _, err := b.removePod(ctx, p); err != nil {
 		return err
@@ -219,5 +215,16 @@ func (b *wcifsBackend) gc(ctx context.Context, s *session) error {
 		}
 		return errors.Join(append(errs, os.RemoveAll(filepath.Join(b.dir, "image")))...)
 	}))
+	return nil
+}
+
+var procCopyFileW = windows.NewLazySystemDLL("kernel32.dll").NewProc("CopyFileW")
+
+// copyFileW copies with the OS copy engine.
+func copyFileW(src, dst string) error {
+	r, _, err := procCopyFileW.Call(uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(src))), uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(dst))), 1)
+	if r == 0 {
+		return err
+	}
 	return nil
 }
