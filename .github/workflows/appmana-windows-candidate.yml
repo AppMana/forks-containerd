@@ -131,6 +131,16 @@ jobs:
           $out
           if ($code -ne 0) { exit $code }
           if ($out -match '--- SKIP') { throw 'VHDX layer tests were skipped on this runner' }
+      - name: vhdx snapshotter, differ and mount tests over that hcsshim
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          go mod edit -replace github.com/Microsoft/hcsshim=./hcsshim
+          $out = go test -mod=mod -count=1 -v -run 'TestVHDX' ./plugins/snapshots/vhdx/ ./plugins/diff/windows/ ./core/mount/ 2>&1
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { exit $code }
+          if ($out -match '--- SKIP') { throw 'vhdx tests were skipped on this runner' }
   linux:
     needs: version
     runs-on: ubuntu-24.04
