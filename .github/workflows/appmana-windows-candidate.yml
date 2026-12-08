@@ -314,6 +314,14 @@ jobs:
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true
           (Get-MpComputerStatus).RealTimeProtectionEnabled
+      - name: Allow the container filters on Dev Drives
+        if: matrix.host == 'devdrive'
+        shell: pwsh
+        run: |
+          # Microsoft's Dev Drive filter table: "Docker: Running containers out
+          # of Dev Drive | bindFlt, wcifs"; UnionFS for CimFS scratches.
+          fsutil devdrv setfiltersallowed "bindFlt, wcifs, UnionFS"
+          fsutil devdrv query
       - name: Measure
         timeout-minutes: 40
         shell: pwsh
