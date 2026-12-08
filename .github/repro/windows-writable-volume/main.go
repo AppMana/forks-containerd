@@ -67,6 +67,8 @@ func main() {
 		err = runBench(context.Background(), c, rec)
 	case "rootfs":
 		err = runRootfs(context.Background(), c, rec)
+	case "refsoverlay":
+		err = runRefsOverlay(context.Background(), c, rec)
 	case "chain":
 		err = runChain(context.Background(), c, rec)
 	default:
