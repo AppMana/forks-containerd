@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   # The one place the fork release version is set. A tag build must carry this name.
-  VERSION: v2.3.6-appmana.post.5
+  VERSION: v2.3.6-appmana.post.6
 jobs:
   version:
     runs-on: ubuntu-24.04
@@ -130,9 +130,35 @@ jobs:
           name: linux-runtime-${{ github.sha }}
           path: ${{ runner.temp }}/linux-candidate
           if-no-files-found: error
+  image-volume-linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install runc, CNI plugins and crictl
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gperf
+          script/setup/install-seccomp
+          script/setup/install-runc
+          script/setup/install-cni $(grep containernetworking/plugins go.mod | awk '{print $2}')
+          script/setup/install-critools
+      - name: Build and install containerd
+        run: |
+          make binaries GO_BUILD_FLAGS="-mod=vendor"
+          sudo -E PATH=$PATH make install
+      - name: Image volume overlayfs unit tests as root
+        run: sudo -E PATH=$PATH go test -count=1 -v -run 'TestMutateImageMount|TestImageVolume|TestCleanupImageMounts' ./internal/cri/server -test.root
+      - name: Image volume CRI integration tests
+        if: ${{ !cancelled() }}
+        run: CONTAINERD_RUNTIME=io.containerd.runc.v2 FOCUS='^TestImageVolume' make cri-integration
   release:
     if: github.ref_type == 'tag'
-    needs: [build, native-tests, linux]
+    needs: [build, native-tests, linux, image-volume-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

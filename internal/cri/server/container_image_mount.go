@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/containerd/platforms"
@@ -33,6 +35,8 @@ import (
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 	crierrors "k8s.io/cri-api/pkg/errors"
 )
+
+var dns1123Label = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 func (c *criService) mutateMounts(
 	ctx context.Context,
@@ -80,8 +84,15 @@ func (c *criService) mutateImageMount(
 	if extraMount.GetHostPath() != "" {
 		return fmt.Errorf("hostpath must be empty while mount image: %+v", extraMount)
 	}
+	var volumeName string
 	if !extraMount.GetReadonly() {
-		return fmt.Errorf("readonly must be true while mount image: %+v", extraMount)
+		volumeName = imageSpec.GetAnnotations()[annotations.ImageVolumeName]
+		if volumeName == "" {
+			return fmt.Errorf("writable image mount requires the %s image annotation: %+v", annotations.ImageVolumeName, extraMount)
+		}
+		if len(volumeName) > 63 || !dns1123Label.MatchString(volumeName) {
+			return fmt.Errorf("image volume name %q is not a valid DNS-1123 label", volumeName)
+		}
 	}
 
 	ref := imageSpec.GetImage()
@@ -101,6 +112,9 @@ func (c *criService) mutateImageMount(
 	imageID := containerdImage.Target().Digest.Encoded()
 
 	target := c.getImageVolumeHostPath(sandboxID, imageID)
+	if volumeName != "" {
+		target = c.getWritableImageVolumeHostPath(sandboxID, volumeName)
+	}
 
 	// Already mounted in another container on the same pod
 	//

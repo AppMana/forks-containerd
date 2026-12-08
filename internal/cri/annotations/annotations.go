@@ -94,6 +94,11 @@ const (
 	// and will be removed in containerd 2.5.
 	RuntimeHandler = "io.containerd.cri.runtime-handler"
 
+	// ImageVolumeName is an image annotation on a writable image volume
+	// mount that names the pod volume. Each named volume gets its own
+	// writable snapshot, shared by the containers of the pod that mount it.
+	ImageVolumeName = "io.kubernetes.cri.image-volume-name"
+
 	// WindowsHostProcess is used by hcsshim to identify windows pods that are running HostProcesses
 	WindowsHostProcess = "microsoft.com/hostprocess-container"
 )
