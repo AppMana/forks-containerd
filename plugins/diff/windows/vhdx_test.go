@@ -26,8 +26,11 @@ import (
 
 	"github.com/Microsoft/go-winio"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	bolt "go.etcd.io/bbolt"
 
+	"github.com/containerd/containerd/v2/core/metadata"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/testutil"
 	"github.com/containerd/containerd/v2/plugins/content/local"
 	"github.com/containerd/containerd/v2/plugins/diff/windows"
@@ -52,7 +55,13 @@ func TestVHDXDiff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := windows.NewVHDXDiff(cs)
+	db, err := bolt.Open(filepath.Join(root, "metadata.db"), 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx = namespaces.WithNamespace(ctx, "vhdx-diff")
+	d, err := windows.NewVHDXDiff(metadata.NewDB(db, cs, nil).ContentStore())
 	if err != nil {
 		t.Fatal(err)
 	}
