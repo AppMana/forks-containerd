@@ -315,26 +315,50 @@ func stopContainer(p *pod) {
 // WCIFS over it, and with layers that hold only the base layer's Hives.
 func runActivatedVHDX(ctx context.Context, rec *recorder, b *vhdxBackend, legacy string, legacyLayers, cimLayers []hcsshim.Layer, etw string) {
 	stubs := map[string][]hcsshim.Layer{}
-	for _, withFiles := range []bool{false, true} {
-		name := "hives-only"
-		if withFiles {
-			name = "hives-and-empty-files"
+	if entries, err := os.ReadDir(legacy); err == nil {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
 		}
-		stub := filepath.Join(b.dir, "stub", name)
+		rec.set("rootfs.legacy_layer.root_entries", names)
+	}
+	if layout, err := os.ReadFile(filepath.Join(legacy, "layout")); err == nil {
+		rec.set("rootfs.legacy_layer.layout", string(layout))
+	}
+	for _, v := range []struct {
+		name          string
+		layout, files bool
+	}{{"hives-only", false, false}, {"hives-and-empty-files", false, true}, {"hives-and-layout", true, false}, {"hives-layout-and-empty-files", true, true}} {
+		stub := filepath.Join(b.dir, "stub", v.name)
 		if err := copyTree(filepath.Join(legacy, "Hives"), filepath.Join(stub, "Hives")); err != nil {
-			rec.err("rootfs.stub."+name, err)
+			rec.err("rootfs.stub."+v.name, err)
 			continue
 		}
-		if withFiles {
+		if v.files {
 			os.MkdirAll(filepath.Join(stub, "Files"), 0o755)
 		}
-		rec.set("rootfs.stub."+name+".bytes", dirBytes(stub))
-		id, err := hcsshim.NameToGuid(name)
+		if v.layout {
+			if err := copyFile(filepath.Join(legacy, "layout"), filepath.Join(stub, "layout")); err != nil {
+				rec.err("rootfs.stub."+v.name, err)
+				continue
+			}
+		}
+		rec.set("rootfs.stub."+v.name+".bytes", dirBytes(stub))
+		id, err := hcsshim.NameToGuid(v.name)
 		if err != nil {
-			rec.err("rootfs.stub."+name, err)
+			rec.err("rootfs.stub."+v.name, err)
 			continue
 		}
-		stubs[name] = []hcsshim.Layer{{ID: id.ToString(), Path: stub}}
+		stubs[v.name] = []hcsshim.Layer{{ID: id.ToString(), Path: stub}}
+	}
+	if out, err := exec.Command("logman", "query", "providers").CombinedOutput(); err == nil {
+		var compute []string
+		for _, l := range strings.Split(string(out), "\n") {
+			if strings.Contains(strings.ToLower(l), "compute") || strings.Contains(strings.ToLower(l), "wcifs") || strings.Contains(strings.ToLower(l), "container") {
+				compute = append(compute, strings.TrimSpace(l))
+			}
+		}
+		rec.set("etw.providers", compute)
 	}
 	rec.set("rootfs.legacy_layer.bytes", dirBytes(legacy))
 	rec.set("rootfs.legacy_layer.hives_bytes", dirBytes(filepath.Join(legacy, "Hives")))
@@ -347,6 +371,9 @@ func runActivatedVHDX(ctx context.Context, rec *recorder, b *vhdxBackend, legacy
 		{"activated_vhdx_cim_layers", cimLayers, false},
 		{"activated_vhdx_hives_only_layer", stubs["hives-only"], false},
 		{"activated_vhdx_hives_and_empty_files_layer", stubs["hives-and-empty-files"], false},
+		{"activated_vhdx_hives_and_layout_layer", stubs["hives-and-layout"], false},
+		{"activated_vhdx_hives_layout_and_empty_files_layer", stubs["hives-layout-and-empty-files"], false},
+		{"activated_vhdx_wcifs_hives_layout_and_empty_files_layer", stubs["hives-layout-and-empty-files"], true},
 		{"activated_vhdx_no_layers", nil, false},
 		{"activated_vhdx_wcifs_legacy_layers", legacyLayers, true},
 	} {
@@ -407,8 +434,14 @@ func traceStart(rec *recorder, dir, name string) func() {
 	providers := filepath.Join(dir, "providers.txt")
 	// The TraceLogging provider Microsoft.Windows.HyperV.Compute, and
 	// Microsoft-Windows-Kernel-File create, close and operation-end events.
-	os.WriteFile(providers, []byte("{"+traceLoggingID("Microsoft.Windows.HyperV.Compute")+"} 0xffffffffffffffff 0xff\r\n"+
-		"{EDD08927-9CC4-4E65-B970-C2560FB5C289} 0x10f0 0xff\r\n"), 0o644)
+	// Plus the manifest provider Microsoft-Windows-Hyper-V-Compute when the
+	// host registers it.
+	list := "{" + traceLoggingID("Microsoft.Windows.HyperV.Compute") + "} 0xffffffffffffffff 0xff\r\n" +
+		"{EDD08927-9CC4-4E65-B970-C2560FB5C289} 0x10f0 0xff\r\n"
+	if g := providerGUID("Microsoft-Windows-Hyper-V-Compute"); g != "" {
+		list += g + " 0xffffffffffffffff 0xff\r\n"
+	}
+	os.WriteFile(providers, []byte(list), 0o644)
 	session := "wwv-" + name
 	etl := filepath.Join(dir, name+".etl")
 	if out, err := exec.Command("logman", "start", session, "-pf", providers, "-o", etl, "-ets", "-bs", "1024", "-nb", "64", "256").CombinedOutput(); err != nil {
@@ -454,4 +487,20 @@ func traceLoggingID(name string) string {
 	sum := h.Sum(nil)
 	sum[7] = sum[7]&0x0F | 0x50
 	return fmt.Sprintf("%08X-%04X-%04X-%X-%X", binary.LittleEndian.Uint32(sum[0:4]), binary.LittleEndian.Uint16(sum[4:6]), binary.LittleEndian.Uint16(sum[6:8]), sum[8:10], sum[10:16])
+}
+
+// providerGUID is the {GUID} logman lists for a registered provider name.
+func providerGUID(name string) string {
+	out, err := exec.Command("logman", "query", "providers", name).CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		if i := strings.Index(l, "{"); i >= 0 && strings.HasPrefix(strings.TrimSpace(l), name) {
+			if j := strings.Index(l[i:], "}"); j > 0 {
+				return l[i : i+j+1]
+			}
+		}
+	}
+	return ""
 }
