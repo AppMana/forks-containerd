@@ -11,6 +11,9 @@ on:
       bench-hosts:
         description: 'Where pod files live: vhdx (dedicated volume of the candidate''s file system), vhdx-refs, vhdx-ntfs, dir (the runner drive itself)'
         default: '["vhdx"]'
+      bench-containers:
+        description: Start a process-isolated container on every pod in the concurrency test
+        default: 'false'
       bench-defender:
         description: Defender real-time monitoring, on or off
         default: '["on"]'
@@ -325,6 +328,7 @@ jobs:
           $runArgs = if ($mode -eq 'rootfs') { @('-mode', 'rootfs') } else { @('-mode', 'bench', '-candidate', $mode) }
           $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
             '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
+          if ('${{ inputs.bench-containers }}' -eq 'true') { $runArgs += @('-containers') }
           switch ('${{ matrix.host }}') {
             'vhdx' { }
             'vhdx-refs' { $runArgs += @('-host-fs', 'ReFS') }

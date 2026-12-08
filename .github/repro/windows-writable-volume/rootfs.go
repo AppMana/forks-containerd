@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -245,4 +246,56 @@ func runProcess(ctr hcsshim.Container, cmd string) (string, int, error) {
 		return string(outB) + string(errB), code, werr
 	}
 	return string(outB) + string(errB), code, cerr
+}
+
+// startContainer starts a process-isolated container on the pod's root and
+// runs one command in it that writes to the root.
+func startContainer(ctx context.Context, p *pod) ([]phase, error) {
+	var phases []phase
+	if p.layers == nil {
+		return phases, errors.New("this backend gives no container layers")
+	}
+	id := "wwv-" + p.name
+	t := now()
+	progress(ctx, "container_create")
+	ctr, err := hcsshim.CreateContainer(id, &hcsshim.ContainerConfig{
+		SystemType:                  "Container",
+		Name:                        id,
+		Owner:                       "windows-writable-volume",
+		VolumePath:                  strings.TrimSuffix(p.root, `\`),
+		LayerFolderPath:             p.layerFolder,
+		Layers:                      p.layers,
+		HostName:                    "bench",
+		TerminateOnLastHandleClosed: true,
+	})
+	if err != nil {
+		return phases, fmt.Errorf("create container: %w", err)
+	}
+	p.ctr = ctr
+	phases = append(phases, phase{"container_create", since(t)})
+	t = now()
+	progress(ctx, "container_start")
+	if err := ctr.Start(); err != nil {
+		return phases, fmt.Errorf("start container: %w", err)
+	}
+	phases = append(phases, phase{"container_start", since(t)})
+	t = now()
+	progress(ctx, "container_cmd")
+	out, code, err := runProcess(ctr, `cmd /c echo w> C:\w.txt && type C:\w.txt`)
+	if err == nil && (code != 0 || !strings.Contains(out, "w")) {
+		err = fmt.Errorf("exit %d: %q", code, out)
+	}
+	if err != nil {
+		return phases, fmt.Errorf("container command: %w", err)
+	}
+	phases = append(phases, phase{"container_cmd", since(t)})
+	return phases, nil
+}
+
+func stopContainer(p *pod) {
+	if err := p.ctr.Terminate(); hcsshim.IsPending(err) {
+		p.ctr.WaitTimeout(2 * time.Minute)
+	}
+	p.ctr.Close()
+	p.ctr = nil
 }

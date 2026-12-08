@@ -35,6 +35,10 @@ type pod struct {
 	backing string // the host file that holds the pod's writes
 	disk    *attachedDisk
 	mount   string
+	// layerFolder and layers start a process-isolated container on root.
+	layerFolder string
+	layers      []hcsshim.Layer
+	ctr         hcsshim.Container
 }
 
 func (p *pod) file() string { return p.root + dataDir + `\` + dataFile }
@@ -353,6 +357,16 @@ func (b *cimBackend) newPod(ctx context.Context, name string) (*pod, []phase, er
 	}
 	phases = append(phases, phase{"mount_scratch", since(t)})
 	p.root, p.volume = root, root
+	raw, err := os.ReadFile(p.mount + ":hcsshim.cim-mount")
+	if err != nil {
+		return nil, phases, err
+	}
+	var m cimMountRecord
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, phases, err
+	}
+	p.layerFolder = p.dir
+	p.layers = []hcsshim.Layer{{ID: strings.TrimSuffix(strings.TrimPrefix(m.Volume, `\\?\Volume{`), `}\`), Path: m.Volume}}
 	return p, phases, nil
 }
 
@@ -470,7 +484,7 @@ func dirBytes(dir string) int64 {
 
 // concurrency creates n pods at once from one image, checks each reads the
 // image, and then removes them all at once.
-func concurrency(ctx context.Context, s *session, b backend, n int, stall time.Duration) bool {
+func concurrency(ctx context.Context, s *session, b backend, n int, stall time.Duration, containers bool) bool {
 	key := fmt.Sprintf("concurrency.%d", n)
 	type res struct {
 		p      *pod
@@ -496,6 +510,11 @@ func concurrency(ctx context.Context, s *session, b backend, n int, stall time.D
 				var got []byte
 				if got, err = readAt(p.file(), 0, 4096); err == nil && !bytes.Equal(got, want) {
 					err = errors.New("image file contents differ")
+				}
+				if err == nil && containers {
+					var cph []phase
+					cph, err = startContainer(pctx, p)
+					ph = append(ph, cph...)
 				}
 			}
 			out[i] = res{p, ph, since(t), err}
@@ -560,7 +579,14 @@ func concurrency(ctx context.Context, s *session, b backend, n int, stall time.D
 			continue
 		}
 		rwg.Go(func() {
-			ph, err := b.removePod(ctx, r.p)
+			var ph []phase
+			if r.p.ctr != nil {
+				t := now()
+				stopContainer(r.p)
+				ph = append(ph, phase{"container_stop", since(t)})
+			}
+			rph, err := b.removePod(ctx, r.p)
+			ph = append(ph, rph...)
 			mu.Lock()
 			defer mu.Unlock()
 			for _, x := range ph {

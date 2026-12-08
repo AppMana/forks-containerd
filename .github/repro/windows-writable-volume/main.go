@@ -33,13 +33,14 @@ type config struct {
 	size                                       int64
 	readTime                                   time.Duration
 	concurrency                                []int
+	containers                                 bool
 }
 
 func main() {
 	var c config
 	var conc string
 	flag.StringVar(&c.mode, "mode", "bench", "bench or rootfs")
-	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, refs-diff, refs-host-clone or cimfs")
+	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, refs-diff, refs-host-clone, cimfs or wcifs")
 	flag.StringVar(&c.hostVHDX, "host-vhdx", "", "VHDX file to create for the dedicated host volume")
 	flag.StringVar(&c.host, "host", "vhdx", "vhdx: a dedicated host volume in -host-vhdx; dir: -dir on the volume that holds it")
 	flag.StringVar(&c.hostFS, "host-fs", "", "file system of the dedicated host volume, instead of the candidate's")
@@ -48,6 +49,7 @@ func main() {
 	flag.StringVar(&c.out, "out", "results.json", "results file")
 	flag.Int64Var(&c.size, "data-size", 2<<30, "size of the random file in the image")
 	flag.DurationVar(&c.readTime, "read-time", 10*time.Second, "duration of each read test")
+	flag.BoolVar(&c.containers, "containers", false, "start a process-isolated container on each pod in the concurrency test")
 	flag.StringVar(&conc, "concurrency", "64,128,256", "pod counts for the concurrency test")
 	flag.Parse()
 	for _, f := range strings.Split(conc, ",") {
@@ -131,6 +133,8 @@ func runBench(ctx context.Context, c config, rec *recorder) error {
 		b = &vhdxBackend{dir: host.dir, guestFS: "NTFS", clone: true, layer: c.layer, size: c.size}
 	case "cimfs":
 		b = &cimBackend{dir: host.dir, layer: c.layer, size: c.size}
+	case "wcifs":
+		b = &wcifsBackend{dir: host.dir, layer: c.layer, size: c.size}
 	default:
 		return fmt.Errorf("unknown candidate %q", c.candidate)
 	}
@@ -198,7 +202,7 @@ func runBench(ctx context.Context, c config, rec *recorder) error {
 
 	rec.err("reboot.result", b.rebootSim(ctx, s))
 	for _, n := range c.concurrency {
-		if !concurrency(ctx, s, b, n, 10*time.Minute) {
+		if !concurrency(ctx, s, b, n, 10*time.Minute, c.containers) {
 			if err := dumpStacks(c.out + ".stacks.txt"); err != nil {
 				rec.err("concurrency.stacks", err)
 			}
