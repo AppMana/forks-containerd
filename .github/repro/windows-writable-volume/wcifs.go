@@ -63,7 +63,7 @@ func (b *wcifsBackend) prepare(ctx context.Context, s *session) error {
 	}
 	rec.ms("prepare.legacy.import.nanoserver", since(t))
 	t = now()
-	dr := dataLayer(b.size)
+	dr := dataLayerTar(b.size, true)
 	_, err = ociwclayer.ImportLayerFromTar(ctx, dr, b.data, []string{b.base})
 	dr.Close()
 	if err != nil {

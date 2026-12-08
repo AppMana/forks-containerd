@@ -36,12 +36,22 @@ func dataPrefix(n int) []byte {
 
 // dataLayer streams a Windows layer tar holding Files/data/blob.bin, size
 // bytes of ChaCha8 output.
-func dataLayer(size int64) io.ReadCloser {
+func dataLayer(size int64) io.ReadCloser { return dataLayerTar(size, false) }
+
+// dataLayerTar is the data layer; withFiles starts it with the Files
+// directory entry, which the legacy layer writer needs to create Files.
+func dataLayerTar(size int64, withFiles bool) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
 		mt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 		tw := tar.NewWriter(pw)
-		err := tw.WriteHeader(&tar.Header{Name: "Files/" + dataDir + "/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mt, Format: tar.FormatPAX})
+		var err error
+		if withFiles {
+			err = tw.WriteHeader(&tar.Header{Name: "Files/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mt, Format: tar.FormatPAX})
+		}
+		if err == nil {
+			err = tw.WriteHeader(&tar.Header{Name: "Files/" + dataDir + "/", Typeflag: tar.TypeDir, Mode: 0o755, ModTime: mt, Format: tar.FormatPAX})
+		}
 		if err == nil {
 			err = tw.WriteHeader(&tar.Header{Name: "Files/" + dataDir + "/" + dataFile, Typeflag: tar.TypeReg, Size: size, Mode: 0o644, ModTime: mt, Format: tar.FormatPAX})
 		}
