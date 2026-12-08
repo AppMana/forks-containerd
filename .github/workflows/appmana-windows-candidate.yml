@@ -8,6 +8,12 @@ on:
       bench-modes:
         description: Writable volume bench modes, on bench/ branches
         default: '["ntfs-diff", "refs-diff", "refs-host-clone", "cimfs", "rootfs"]'
+      bench-hosts:
+        description: 'Where pod files live: vhdx (dedicated volume of the candidate''s file system), vhdx-refs, vhdx-ntfs, dir (the runner drive itself)'
+        default: '["vhdx"]'
+      bench-defender:
+        description: Defender real-time monitoring, on or off
+        default: '["on"]'
 permissions:
   contents: read
 env:
@@ -256,8 +262,10 @@ jobs:
       matrix:
         os: [windows-2022, windows-2025]
         mode: ${{ fromJSON(inputs.bench-modes || '["ntfs-diff", "refs-diff", "refs-host-clone", "cimfs", "rootfs"]') }}
+        host: ${{ fromJSON(inputs.bench-hosts || '["vhdx"]') }}
+        defender: ${{ fromJSON(inputs.bench-defender || '["on"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 60
     env:
       GOWORK: 'off'
     steps:
@@ -297,8 +305,14 @@ jobs:
           Get-Volume | Where-Object DriveLetter | Format-Table -AutoSize DriveLetter, FileSystem, Size, SizeRemaining
           Get-CimInstance Win32_SystemDriver -Filter "Name='ReFS'" | Format-List Name, State, StartMode
           (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\ReFS).Start
+      - name: Turn Defender real-time monitoring off
+        if: matrix.defender == 'off'
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          (Get-MpComputerStatus).RealTimeProtectionEnabled
       - name: Measure
-        timeout-minutes: 100
+        timeout-minutes: 40
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -311,6 +325,13 @@ jobs:
           $runArgs = if ($mode -eq 'rootfs') { @('-mode', 'rootfs') } else { @('-mode', 'bench', '-candidate', $mode) }
           $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
             '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
+          switch ('${{ matrix.host }}') {
+            'vhdx' { }
+            'vhdx-refs' { $runArgs += @('-host-fs', 'ReFS') }
+            'vhdx-ntfs' { $runArgs += @('-host-fs', 'NTFS') }
+            'dir' { $runArgs += @('-host', 'dir') }
+            default { throw 'unknown host ${{ matrix.host }}' }
+          }
           $PSNativeCommandUseErrorActionPreference = $false
           & $exe @runArgs
           $code = $LASTEXITCODE
@@ -319,8 +340,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: writable-volume-${{ matrix.os }}-${{ matrix.mode }}
-          path: ${{ runner.temp }}/results.json
+          name: writable-volume-${{ matrix.os }}-${{ matrix.mode }}-${{ matrix.host }}-defender-${{ matrix.defender }}
+          path: ${{ runner.temp }}/results.json*
           if-no-files-found: warn
   linux:
     needs: version

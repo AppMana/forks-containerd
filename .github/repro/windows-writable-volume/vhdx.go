@@ -248,3 +248,36 @@ func copyFile(src, dst string) error {
 	}
 	return d.Close()
 }
+
+// hostDir uses dir on the volume that already holds it, with that volume's
+// counters, instead of a dedicated host volume.
+func hostDir(dir string) (*hostVolume, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	buf := make([]uint16, windows.MAX_PATH)
+	if err := windows.GetVolumePathName(windows.StringToUTF16Ptr(dir), &buf[0], uint32(len(buf))); err != nil {
+		return nil, fmt.Errorf("volume path of %s: %w", dir, err)
+	}
+	mountPoint := windows.UTF16ToString(buf)
+	if err := windows.GetVolumeNameForVolumeMountPoint(windows.StringToUTF16Ptr(mountPoint), &buf[0], uint32(len(buf))); err != nil {
+		return nil, fmt.Errorf("volume name of %s: %w", mountPoint, err)
+	}
+	volume := windows.UTF16ToString(buf)
+	fsName := make([]uint16, windows.MAX_PATH)
+	if err := windows.GetVolumeInformation(windows.StringToUTF16Ptr(mountPoint), nil, 0, nil, nil, nil, &fsName[0], uint32(len(fsName))); err != nil {
+		return nil, fmt.Errorf("file system of %s: %w", mountPoint, err)
+	}
+	disk, err := volumeDisk(volume)
+	if err != nil {
+		return nil, err
+	}
+	hv := &hostVolume{disk: disk, volume: volume, dir: dir, fs: windows.UTF16ToString(fsName)}
+	if _, err := deviceCounters(hv.disk); err != nil {
+		return nil, err
+	}
+	if _, err := deviceCounters(hv.volume); err != nil {
+		return nil, err
+	}
+	return hv, nil
+}

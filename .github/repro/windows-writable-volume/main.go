@@ -29,6 +29,7 @@ import (
 
 type config struct {
 	mode, candidate, hostVHDX, dir, layer, out string
+	host, hostFS                               string
 	size                                       int64
 	readTime                                   time.Duration
 	concurrency                                []int
@@ -40,6 +41,8 @@ func main() {
 	flag.StringVar(&c.mode, "mode", "bench", "bench or rootfs")
 	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, refs-diff, refs-host-clone or cimfs")
 	flag.StringVar(&c.hostVHDX, "host-vhdx", "", "VHDX file to create for the dedicated host volume")
+	flag.StringVar(&c.host, "host", "vhdx", "vhdx: a dedicated host volume in -host-vhdx; dir: -dir on the volume that holds it")
+	flag.StringVar(&c.hostFS, "host-fs", "", "file system of the dedicated host volume, instead of the candidate's")
 	flag.StringVar(&c.dir, "dir", "", "empty directory to mount the host volume at")
 	flag.StringVar(&c.layer, "layer", "", "Nano Server base layer blob (.tar.gz)")
 	flag.StringVar(&c.out, "out", "results.json", "results file")
@@ -86,10 +89,21 @@ func setup(c config, rec *recorder, fs string) (*hostVolume, error) {
 		k.Close()
 	}
 	rec.set("system.cpus", runtime.NumCPU())
-	host, err := setupHostVolume(c.hostVHDX, c.dir, fs)
+	if c.hostFS != "" {
+		fs = c.hostFS
+	}
+	var host *hostVolume
+	var err error
+	if c.host == "dir" {
+		host, err = hostDir(c.dir)
+		fs = host.fs
+	} else {
+		host, err = setupHostVolume(c.hostVHDX, c.dir, fs)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("host volume: %w", err)
 	}
+	rec.set("host.mode", c.host)
 	rec.set("host.fs", fs)
 	rec.set("host.disk", host.disk)
 	rec.set("host.volume", host.volume)
@@ -185,7 +199,10 @@ func runBench(ctx context.Context, c config, rec *recorder) error {
 	rec.err("reboot.result", b.rebootSim(ctx, s))
 	for _, n := range c.concurrency {
 		if !concurrency(ctx, s, b, n, 10*time.Minute) {
-			break
+			if err := dumpStacks(c.out + ".stacks.txt"); err != nil {
+				rec.err("concurrency.stacks", err)
+			}
+			return fmt.Errorf("%d pods attaching at once stalled; goroutine stacks in %s.stacks.txt", n, c.out)
 		}
 	}
 	rec.err("gc.result", b.gc(ctx, s))

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"runtime/pprof"
 	"slices"
 	"sync"
 	"time"
@@ -344,4 +345,15 @@ func (s *session) reclaimed(key string, fn func() error) error {
 	free1, wait, ok1 := s.settledFree()
 	s.rec.set(key+".reclaimed_bytes", map[string]any{"bytes": int64(free1) - int64(free0), "settle_ms": ms(wait), "settled": ok0 && ok1})
 	return err
+}
+
+// dumpStacks writes every goroutine's stack, to show which call each stuck
+// pod is blocked in.
+func dumpStacks(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return pprof.Lookup("goroutine").WriteTo(f, 2)
 }
