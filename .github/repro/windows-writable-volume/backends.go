@@ -498,10 +498,13 @@ func dirBytes(dir string) int64 {
 	return n
 }
 
+// concurrencyPrefix prefixes the keys concurrency records.
+var concurrencyPrefix string
+
 // concurrency creates n pods at once from one image, checks each reads the
 // image, and then removes them all at once.
 func concurrency(ctx context.Context, s *session, b backend, n int, stall time.Duration, containers bool) bool {
-	key := fmt.Sprintf("concurrency.%d", n)
+	key := fmt.Sprintf("%sconcurrency.%d", concurrencyPrefix, n)
 	type res struct {
 		p      *pod
 		phases []phase

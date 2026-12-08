@@ -347,7 +347,7 @@ jobs:
           $drive = (Get-Volume | Where-Object { $_.DriveLetter -in 'C', 'D' } | Sort-Object SizeRemaining -Descending | Select-Object -First 1).DriveLetter
           "host volume VHDX on ${drive}:"
           $mode = '${{ matrix.mode }}'
-          $runArgs = if ($mode -in 'rootfs', 'chain', 'refsoverlay', 'winfsp') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
+          $runArgs = if ($mode -in 'rootfs', 'chain', 'refsoverlay', 'winfsp', 'prepareprof') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
           $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
             '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
           if ('${{ inputs.bench-containers }}' -eq 'true') { $runArgs += @('-containers') }

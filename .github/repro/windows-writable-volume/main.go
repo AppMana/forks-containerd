@@ -71,6 +71,8 @@ func main() {
 		err = runRefsOverlay(context.Background(), c, rec)
 	case "winfsp":
 		err = runWinFsp(context.Background(), c, rec)
+	case "prepareprof":
+		err = runPrepareProfile(context.Background(), c, rec)
 	case "chain":
 		err = runChain(context.Background(), c, rec)
 	default:
