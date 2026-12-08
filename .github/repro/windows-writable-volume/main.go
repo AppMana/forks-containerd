@@ -75,7 +75,7 @@ func main() {
 		err = runPrepareProfile(context.Background(), c, rec)
 	case "chain":
 		err = runChain(context.Background(), c, rec)
-	case "chainstart-backends", "chainstart-caps":
+	case "chainstart-backends", "chainstart-caps", "chainstart-backends-late", "chainstart-caps-late":
 		err = runChainStart(context.Background(), c, rec)
 	default:
 		err = fmt.Errorf("unknown mode %q", c.mode)

@@ -17,6 +17,10 @@ import (
 var chainStartPasses = map[string][]string{
 	"chainstart-backends": {"cim", "vhdx_prepare_layer", "legacy", "vhdx_mount_all_first"},
 	"chainstart-caps":     {"vhdx_prepare_layer", "vhdx_cap_8", "vhdx_cap_16", "vhdx_cap_32"},
+	// The uncapped PrepareLayer pass stalls on Windows Server 2025, so these
+	// run it last, with more time.
+	"chainstart-backends-late": {"cim", "legacy", "vhdx_mount_all_first", "vhdx_prepare_layer"},
+	"chainstart-caps-late":     {"vhdx_cap_8", "vhdx_cap_16", "vhdx_cap_32", "vhdx_prepare_layer"},
 }
 
 // runChainStart unpacks image A, the 20 layer chain, as forked CIMs, legacy
@@ -73,7 +77,7 @@ func runChainStart(ctx context.Context, c config, rec *recorder) error {
 		}
 		concurrencyPrefix = "start_" + pass + "."
 		mountAllBeforeCreate = pass == "vhdx_mount_all_first"
-		ok := concurrency(ctx, r.s, b, 256, 10*time.Minute, true)
+		ok := concurrency(ctx, r.s, b, 256, 15*time.Minute, true)
 		concurrencyPrefix = ""
 		mountAllBeforeCreate = false
 		if !ok {
