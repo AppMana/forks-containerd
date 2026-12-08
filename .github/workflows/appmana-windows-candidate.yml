@@ -96,7 +96,7 @@ jobs:
             $code = $LASTEXITCODE
             $out
             if ($code -ne 0) { exit $code }
-            if ($out -match '--- SKIP') { throw "$($t.exe) skipped vhdx tests on this runner" }
+            if ($out -match '(?m)^--- SKIP') { throw "$($t.exe) skipped vhdx tests on this runner" }
           }
   vhdx-windows:
     strategy:
@@ -131,7 +131,7 @@ jobs:
           $code = $LASTEXITCODE
           $out
           if ($code -ne 0) { exit $code }
-          if ($out -match '--- SKIP') { throw 'VHDX layer tests were skipped on this runner' }
+          if ($out -match '(?m)^--- SKIP') { throw 'VHDX layer tests were skipped on this runner' }
       - name: vhdx snapshotter, differ and mount tests over that hcsshim
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -141,7 +141,7 @@ jobs:
           $code = $LASTEXITCODE
           $out
           if ($code -ne 0) { exit $code }
-          if ($out -match '--- SKIP') { throw 'vhdx tests were skipped on this runner' }
+          if ($out -match '(?m)^--- SKIP') { throw 'vhdx tests were skipped on this runner' }
   linux:
     needs: version
     runs-on: ubuntu-24.04
