@@ -4,6 +4,10 @@ on:
     branches: [appmana-v2.3.6]
     tags: ['v*-appmana.post.*']
   workflow_dispatch:
+    inputs:
+      hcsshim-ref:
+        description: AppMana/forks-hcsshim ref whose VHDX layer tests the vhdx-windows job runs
+        default: feat/vhdx-layers
 permissions:
   contents: read
 env:
@@ -93,6 +97,40 @@ jobs:
             if ($code -ne 0) { exit $code }
             if ($out -match '--- SKIP') { throw "$($t.exe) skipped CimFS tests on this runner" }
           }
+  vhdx-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: AppMana/forks-hcsshim
+          ref: ${{ inputs.hcsshim-ref || 'feat/vhdx-layers' }}
+          path: hcsshim
+      - name: Install AppMana Go
+        shell: bash
+        env:
+          GO_VERSION: go1.27.4-appmana.1
+          GO_SHA256: 5d14175f531b02bb43a81d3c92e10b14629fbbf8bb0af64b31afee80c1cec18a
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$GO_VERSION" -R AppMana/forks-go -p "$GO_VERSION.windows-amd64.zip" -D "$RUNNER_TEMP"
+          echo "$GO_SHA256  $RUNNER_TEMP/$GO_VERSION.windows-amd64.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/$GO_VERSION.windows-amd64.zip" -d "$RUNNER_TEMP/goroot"
+          echo "$RUNNER_TEMP/goroot/go/bin" >>"$GITHUB_PATH"
+          echo GOTOOLCHAIN=local >>"$GITHUB_ENV"
+      - name: hcsshim VHDX layer tests
+        shell: pwsh
+        run: |
+          $out = go -C hcsshim test -count=1 -v -run 'TestVHDX' ./pkg/ociwclayer/vhdx/ 2>&1
+          $code = $LASTEXITCODE
+          $out
+          if ($code -ne 0) { exit $code }
+          if ($out -match '--- SKIP') { throw 'VHDX layer tests were skipped on this runner' }
   linux:
     needs: version
     runs-on: ubuntu-24.04
