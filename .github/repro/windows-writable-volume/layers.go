@@ -99,6 +99,12 @@ type dirTimes struct {
 // attributes, alternate data streams, reparse points and hard links are kept,
 // whiteouts delete. It returns the number of entries and file bytes written.
 func extractLayer(r io.Reader, root string) (entries int, bytes int64, err error) {
+	return extractLayerHives(r, root, "")
+}
+
+// extractLayerHives is extractLayer that also writes the layer's Hives/
+// entries, its delta registry hives, as files into hivesDir.
+func extractLayerHives(r io.Reader, root, hivesDir string) (entries int, bytes int64, err error) {
 	tr := tar.NewReader(r)
 	var dirs []dirTimes
 	buf := bufio.NewWriterSize(nil, 1<<20)
@@ -107,6 +113,11 @@ func extractLayer(r io.Reader, root string) (entries int, bytes int64, err error
 		name := path.Clean(hdr.Name)
 		rel, ok := strings.CutPrefix(name, "Files/")
 		if !ok {
+			if hive, isHive := strings.CutPrefix(name, "Hives/"); isHive && hivesDir != "" && hdr.Typeflag == tar.TypeReg {
+				if werr := writeFrom(tr, hivesDir+`\`+hive); werr != nil {
+					return entries, bytes, werr
+				}
+			}
 			hdr, err = tr.Next()
 			continue
 		}
@@ -228,4 +239,16 @@ func baseWithData(base string, size int64) io.ReadCloser {
 		}())
 	}()
 	return pr
+}
+
+func writeFrom(r io.Reader, file string) error {
+	f, err := os.Create(file)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }

@@ -39,7 +39,7 @@ type config struct {
 func main() {
 	var c config
 	var conc string
-	flag.StringVar(&c.mode, "mode", "bench", "bench or rootfs")
+	flag.StringVar(&c.mode, "mode", "bench", "bench, rootfs or chain")
 	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, ntfs-chain, refs-diff, refs-host-clone, refs-clone-tree, cimfs or wcifs")
 	flag.StringVar(&c.hostVHDX, "host-vhdx", "", "VHDX file to create for the dedicated host volume")
 	flag.StringVar(&c.host, "host", "vhdx", "vhdx: a dedicated host volume in -host-vhdx; dir: -dir on the volume that holds it")
@@ -67,6 +67,8 @@ func main() {
 		err = runBench(context.Background(), c, rec)
 	case "rootfs":
 		err = runRootfs(context.Background(), c, rec)
+	case "chain":
+		err = runChain(context.Background(), c, rec)
 	default:
 		err = fmt.Errorf("unknown mode %q", c.mode)
 	}

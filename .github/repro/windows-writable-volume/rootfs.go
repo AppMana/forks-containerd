@@ -195,6 +195,10 @@ func runRootfs(ctx context.Context, c config, rec *recorder) error {
 }
 
 func runContainer(rec *recorder, key, volume, layerFolder string, layers []hcsshim.Layer) {
+	runContainerCmds(rec, key, volume, layerFolder, layers, rootfsCommands)
+}
+
+func runContainerCmds(rec *recorder, key, volume, layerFolder string, layers []hcsshim.Layer, cmds []string) {
 	if err := os.WriteFile(volume+"only-in-root.txt", []byte("only in this root"), 0o644); err != nil {
 		rec.err(key+".write_root_file", err)
 		return
@@ -225,7 +229,7 @@ func runContainer(rec *recorder, key, volume, layerFolder string, layers []hcssh
 		return
 	}
 	rec.ms(key+".start", since(t))
-	for i, cmd := range rootfsCommands {
+	for i, cmd := range cmds {
 		out, code, err := runProcess(ctr, cmd)
 		rec.set(fmt.Sprintf("%s.cmd%d", key, i), map[string]any{"command": cmd, "exit": code, "output": out, "error": fmt.Sprint(err)})
 	}
