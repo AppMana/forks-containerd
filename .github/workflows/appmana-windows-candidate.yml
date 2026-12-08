@@ -126,7 +126,7 @@ jobs:
       - name: hcsshim VHDX layer tests
         shell: pwsh
         run: |
-          $out = go -C hcsshim test -count=1 -v -run 'TestVHDX' ./pkg/ociwclayer/vhdx/ 2>&1
+          $out = go -C hcsshim test -count=1 -v -run 'TestVHDX|TestParseVHDX' ./pkg/ociwclayer/vhdx/ ./internal/layers/ 2>&1
           $code = $LASTEXITCODE
           $out
           if ($code -ne 0) { exit $code }
