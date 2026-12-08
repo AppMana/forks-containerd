@@ -162,18 +162,54 @@ func (m *Mount) mountVHDX(target string) (retErr error) {
 	return nil
 }
 
-// Mounted reports whether target is bound to a layer this package mounted.
-// The source a mount records is on the bound volume, so a target that a host
-// restart left unbound has none.
+// Mounted reports whether a binding has target as its root. A host restart
+// removes bindings and leaves their roots as plain directories.
 func Mounted(target string) (bool, error) {
-	_, err := os.Lstat(filepath.Clean(target) + ":" + sourceStreamName)
-	if err == nil {
-		return true, nil
-	}
+	id, err := fileIdentity(target)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	return false, fmt.Errorf("failed to read the source recorded on %s: %w", target, err)
+	if err != nil {
+		return false, err
+	}
+	mappings, err := bindfilter.GetBindMappings(filepath.Dir(filepath.Clean(target)))
+	if err != nil {
+		return false, fmt.Errorf("failed to list the bindings on the volume of %s: %w", target, err)
+	}
+	for _, m := range mappings {
+		mid, err := fileIdentity(m.MountPoint)
+		if err != nil {
+			// The root of another binding that is gone is not target.
+			continue
+		}
+		if mid == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type identity struct {
+	volume, indexHigh, indexLow uint32
+}
+
+// fileIdentity returns the volume and file index of path, which tell two
+// names for one directory from two directories.
+func fileIdentity(path string) (identity, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return identity{}, err
+	}
+	h, err := windows.CreateFile(p, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return identity{}, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer windows.CloseHandle(h) //nolint:errcheck
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return identity{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	return identity{fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow}, nil
 }
 
 // ParentLayerPathsFlag is the options flag used to represent the JSON encoded
