@@ -82,10 +82,18 @@ func writeDeltaHive(path, key string) error {
 	}
 	defer orCall(procORCloseHive, uintptr(h))
 	if key != "" {
-		var k orKey
-		var disp uint32
-		if err := orCall(procORCreateKey, uintptr(h), utf16Ptr(key), 0, 0, 0, uintptr(unsafe.Pointer(&k)), uintptr(unsafe.Pointer(&disp))); err != nil {
-			return err
+		// ORCreateKey creates one level, so each parent key is created first.
+		k := h
+		for _, part := range strings.Split(key, `\`) {
+			var sub orKey
+			var disp uint32
+			if err := orCall(procORCreateKey, uintptr(k), utf16Ptr(part), 0, 0, 0, uintptr(unsafe.Pointer(&sub)), uintptr(unsafe.Pointer(&disp))); err != nil {
+				return err
+			}
+			if k != h {
+				orCall(procORCloseKey, uintptr(k))
+			}
+			k = sub
 		}
 		v, _ := windows.UTF16FromString(key)
 		err := orCall(procORSetValue, uintptr(k), utf16Ptr("layer"), windows.REG_SZ, uintptr(unsafe.Pointer(&v[0])), uintptr(len(v)*2))
