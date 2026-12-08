@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
+
 	"github.com/Microsoft/hcsshim/internal/wclayer"
 	"github.com/Microsoft/hcsshim/internal/winapi"
 	"github.com/Microsoft/hcsshim/osversion"
@@ -111,16 +114,38 @@ func copyFile(src, dst string) (err error) {
 	return err
 }
 
+// copyForBackup copies src to dst, opening src with backup semantics: HCS
+// gives WcSandboxState an ACL that only backup privileges read through.
+func copyForBackup(src, dst string) (err error) {
+	in, err := winio.OpenForBackup(src, windows.GENERIC_READ, windows.FILE_SHARE_READ, windows.OPEN_EXISTING)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cErr := out.Close(); cErr != nil && err == nil {
+			err = cErr
+		}
+	}()
+	_, err = io.Copy(out, in)
+	return err
+}
+
 // finishLayerDir writes the hives of the layer in layerPath, merged up to
 // the layer, under its Hives, and the layout file and empty Files that make
 // layerPath a layer HCS puts WCIFS over a scratch with.
 //
 // A layer's hives start from its parent's, or with no parent from the hive
-// files under Windows\System32\config in volume. Its own image layer delta
-// hives, already under its Hives, merge on next, then the container deltas a
-// scratch volume keeps under WcSandboxState\Hives. A hive with nothing to
-// merge is a hard link to the parent's. A layer with no parent and no hive
-// files, which is not a Windows image, gets no hives.
+// files under Windows\System32\config in volume. A container's registry
+// changes, which a scratch volume keeps under WcSandboxState\Hives, become
+// the layer's delta hives; an image layer's delta hives are already under
+// its Hives. The deltas merge onto the start. A hive with nothing to merge is
+// a hard link to the parent's. A layer whose parent has no hives, or with no
+// parent and no hive files, is not a Windows image and gets no hives.
 func finishLayerDir(layerPath string, parentLayerPaths []string, volume string) error {
 	hivesDir := filepath.Join(layerPath, wclayer.HivesPath)
 	if err := os.MkdirAll(hivesDir, 0o755); err != nil {
@@ -138,28 +163,31 @@ func finishLayerDir(layerPath string, parentLayerPaths []string, volume string) 
 			return err
 		}
 		if !ok {
-			if len(parentLayerPaths) > 0 {
-				return fmt.Errorf("parent layer %s has no hive %s", parentLayerPaths[0], hv.base)
-			}
 			continue
 		}
-		var deltas []string
-		for _, d := range []string{
-			filepath.Join(hivesDir, hv.delta),
-			filepath.Join(volume, sandboxStatePath, wclayer.HivesPath, hv.sandboxDelta),
-		} {
-			ok, err := exists(d)
-			if err != nil {
-				return err
+		delta := filepath.Join(hivesDir, hv.delta)
+		hasDelta, err := exists(delta)
+		if err != nil {
+			return err
+		}
+		sandboxDelta := filepath.Join(volume, sandboxStatePath, wclayer.HivesPath, hv.sandboxDelta)
+		hasSandboxDelta, err := exists(sandboxDelta)
+		if err != nil {
+			return err
+		}
+		if hasSandboxDelta {
+			if hasDelta {
+				return fmt.Errorf("layer %s has both an image layer's and a container's %s", layerPath, hv.delta)
 			}
-			if ok {
-				deltas = append(deltas, d)
+			if err := copyForBackup(sandboxDelta, delta); err != nil {
+				return fmt.Errorf("copy the container's %s: %w", hv.sandboxDelta, err)
 			}
+			hasDelta = true
 		}
 		dst := filepath.Join(hivesDir, hv.base)
 		switch {
-		case len(deltas) > 0:
-			err = mergeHive(start, deltas, dst)
+		case hasDelta:
+			err = mergeHive(start, []string{delta}, dst)
 		case len(parentLayerPaths) > 0:
 			err = os.Link(start, dst)
 		default:

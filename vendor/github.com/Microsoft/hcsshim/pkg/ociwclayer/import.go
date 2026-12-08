@@ -18,7 +18,7 @@ import (
 	"github.com/Microsoft/hcsshim/internal/wclayer"
 )
 
-const WhiteoutPrefix = ".wh."
+const WhiteoutPrefix = wclayer.WhiteoutPrefix
 
 var (
 	// mutatedFiles is a list of files that are mutated by the import process

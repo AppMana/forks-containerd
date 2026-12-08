@@ -5,11 +5,8 @@ package ociwclayer
 import (
 	"archive/tar"
 	"context"
-	"errors"
 	"io"
-	"path/filepath"
 
-	"github.com/Microsoft/go-winio/backuptar"
 	"github.com/Microsoft/hcsshim/internal/wclayer"
 )
 
@@ -60,58 +57,5 @@ func writeTarFromLayer(ctx context.Context, r wclayer.LayerReader, w io.Writer) 
 }
 
 func writeTarEntriesFromLayer(ctx context.Context, r wclayer.LayerReader, t *tar.Writer) error {
-	linkRecords := make(map[[16]byte]string)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		name, size, fileInfo, err := r.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if fileInfo == nil {
-			// Write a whiteout file.
-			hdr := &tar.Header{
-				Name: filepath.ToSlash(filepath.Join(filepath.Dir(name), WhiteoutPrefix+filepath.Base(name))),
-			}
-			err := t.WriteHeader(hdr)
-			if err != nil {
-				return err
-			}
-		} else {
-			numberOfLinks, fileIDInfo, err := r.LinkInfo()
-			if err != nil {
-				return err
-			}
-			if numberOfLinks > 1 {
-				if linkName, ok := linkRecords[fileIDInfo.FileID]; ok {
-					// We've seen this file before, by another name, so put a hardlink in the tar stream.
-					hdr := backuptar.BasicInfoHeader(name, 0, fileInfo)
-					hdr.Mode = 0644
-					hdr.Typeflag = tar.TypeLink
-					hdr.Linkname = linkName
-					if err := t.WriteHeader(hdr); err != nil {
-						return err
-					}
-					continue
-				}
-
-				// All subsequent names for this file will be hard-linked to this name
-				linkRecords[fileIDInfo.FileID] = filepath.ToSlash(name)
-			}
-
-			err = backuptar.WriteTarFileFromBackupStream(t, r, name, size, fileInfo)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return wclayer.WriteTarEntries(ctx, r, t)
 }
