@@ -25,12 +25,19 @@ type wcifsBackend struct {
 	layer string
 	size  int64
 	base  string
+	// chain, when set, is the image's layer folders, highest first.
+	chain []string
 }
 
 // parents are the image's layer folders, highest first, as the windows
 // snapshotter passes them to PrepareLayer: one base layer holding Nano
 // Server and the data file.
-func (b *wcifsBackend) parents() []string { return []string{b.base} }
+func (b *wcifsBackend) parents() []string {
+	if b.chain != nil {
+		return b.chain
+	}
+	return []string{b.base}
+}
 
 func (b *wcifsBackend) layers() ([]hcsshim.Layer, error) {
 	var out []hcsshim.Layer
@@ -75,7 +82,12 @@ func (b *wcifsBackend) prepare(ctx context.Context, s *session) error {
 	return nil
 }
 
-func (b *wcifsBackend) template() string { return filepath.Join(b.base, "blank.vhdx") }
+// template is the scratch template ImportLayerFromTar leaves in the base
+// layer, the lowest parent.
+func (b *wcifsBackend) template() string {
+	ps := b.parents()
+	return filepath.Join(ps[len(ps)-1], "blank.vhdx")
+}
 
 func (b *wcifsBackend) newPod(ctx context.Context, name string) (*pod, []phase, error) {
 	p := &pod{name: name, dir: filepath.Join(b.dir, "pods", name)}

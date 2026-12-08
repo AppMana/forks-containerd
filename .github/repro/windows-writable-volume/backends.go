@@ -322,25 +322,8 @@ func (b *cimBackend) prepare(ctx context.Context, s *session) error {
 	rec.ms("prepare.cim.total", since(total))
 	rec.set("prepare.cim.file_bytes", dirBytes(filepath.Join(b.dir, "image")))
 
-	// The cimfs snapshotter's one-time scratch template, made as it makes it.
 	t = now()
-	scratch := filepath.Join(b.dir, "scratch")
-	if err := os.MkdirAll(scratch, 0o755); err != nil {
-		return err
-	}
-	baseVHD := filepath.Join(scratch, "blank-base.vhdx")
-	b.template = filepath.Join(scratch, "blank.vhdx")
-	h, err := vhd.CreateVirtualDisk(baseVHD, vhd.VirtualDiskAccessNone, vhd.CreateVirtualDiskFlagNone,
-		&vhd.CreateVirtualDiskParameters{Version: 2, Version2: vhd.CreateVersion2{MaximumSize: 10 << 30, BlockSizeInBytes: 1 << 20}})
-	if err != nil {
-		return err
-	}
-	err = computestorage.FormatWritableLayerVhd(ctx, windows.Handle(h))
-	syscall.CloseHandle(h)
-	if err != nil {
-		return err
-	}
-	if err := vhd.CreateDiffVhd(b.template, baseVHD, 1<<20); err != nil {
+	if b.template, err = cimScratchTemplate(ctx, filepath.Join(b.dir, "scratch")); err != nil {
 		return err
 	}
 	rec.ms("prepare.scratch_template_once_per_node", since(t))
@@ -349,6 +332,30 @@ func (b *cimBackend) prepare(ctx context.Context, s *session) error {
 		rec.set("prepare.scratch_template.vhdx", sz)
 	}
 	return nil
+}
+
+// cimScratchTemplate makes the cimfs snapshotter's one-time scratch
+// template in dir, as it makes it.
+func cimScratchTemplate(ctx context.Context, dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	baseVHD := filepath.Join(dir, "blank-base.vhdx")
+	template := filepath.Join(dir, "blank.vhdx")
+	h, err := vhd.CreateVirtualDisk(baseVHD, vhd.VirtualDiskAccessNone, vhd.CreateVirtualDiskFlagNone,
+		&vhd.CreateVirtualDiskParameters{Version: 2, Version2: vhd.CreateVersion2{MaximumSize: 10 << 30, BlockSizeInBytes: 1 << 20}})
+	if err != nil {
+		return "", err
+	}
+	err = computestorage.FormatWritableLayerVhd(ctx, windows.Handle(h))
+	syscall.CloseHandle(h)
+	if err != nil {
+		return "", err
+	}
+	if err := vhd.CreateDiffVhd(template, baseVHD, 1<<20); err != nil {
+		return "", err
+	}
+	return template, nil
 }
 
 func (b *cimBackend) newPod(ctx context.Context, name string) (*pod, []phase, error) {
@@ -501,6 +508,10 @@ func dirBytes(dir string) int64 {
 // concurrencyPrefix prefixes the keys concurrency records.
 var concurrencyPrefix string
 
+// mountAllBeforeCreate holds every container create until every pod is
+// mounted, so no create overlaps a mount.
+var mountAllBeforeCreate bool
+
 // concurrency creates n pods at once from one image, checks each reads the
 // image, and then removes them all at once.
 func concurrency(ctx context.Context, s *session, b backend, n int, stall time.Duration, containers bool) bool {
@@ -516,7 +527,11 @@ func concurrency(ctx context.Context, s *session, b backend, n int, stall time.D
 	finished := make([]atomic.Bool, n)
 	want := dataPrefix(4096)
 	start := make(chan struct{})
-	var wg sync.WaitGroup
+	var wg, mounted sync.WaitGroup
+	gate := mountAllBeforeCreate
+	if gate {
+		mounted.Add(n)
+	}
 	for i := range n {
 		state[i].Store("waiting")
 		wg.Go(func() {
@@ -530,7 +545,18 @@ func concurrency(ctx context.Context, s *session, b backend, n int, stall time.D
 				if got, err = readAt(p.file(), 0, 4096); err == nil && !bytes.Equal(got, want) {
 					err = errors.New("image file contents differ")
 				}
-				if err == nil && containers && p.layers != nil {
+			}
+			if gate {
+				mounted.Done()
+			}
+			if err == nil {
+				if containers && p.layers != nil && gate {
+					t := now()
+					progress(pctx, "wait_all_mounted")
+					mounted.Wait()
+					ph = append(ph, phase{"wait_all_mounted", since(t)})
+				}
+				if containers && p.layers != nil {
 					var cph []phase
 					cph, err = startContainer(pctx, p)
 					ph = append(ph, cph...)
@@ -543,6 +569,12 @@ func concurrency(ctx context.Context, s *session, b backend, n int, stall time.D
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 	t := now()
+	if gate {
+		go func() {
+			mounted.Wait()
+			s.rec.ms(key+".all_mounted_wall", since(t))
+		}()
+	}
 	close(start)
 	stalled := false
 	select {

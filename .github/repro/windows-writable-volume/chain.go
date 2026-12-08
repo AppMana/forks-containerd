@@ -208,6 +208,11 @@ type chainRun struct {
 	hives    map[string]string
 	stubs    map[string][]hcsshim.Layer
 	stubDirs map[string]string
+	// onlyA unpacks image A alone and keeps its CIM and legacy stores, whose
+	// tops are cimTop and legacyChain (highest first), for containers.
+	onlyA       bool
+	cimTop      string
+	legacyChain []string
 }
 
 func (r *chainRun) layerTar(name string) io.ReadCloser {
@@ -231,9 +236,52 @@ func (r *chainRun) parents(name string) []string {
 // legacy layer folders on the same two images, which share their bottom five
 // layers.
 func runChain(ctx context.Context, c config, rec *recorder) error {
-	host, err := setup(c, rec, "NTFS")
+	r, err := newChainRun(ctx, c, rec)
 	if err != nil {
 		return err
+	}
+	r.cimStore()
+	r.legacyStore()
+	if err := r.vhdxStore(); err != nil {
+		return err
+	}
+	for _, img := range []chainImage{r.imgA, r.imgB} {
+		if err := r.buildStub(img); err != nil {
+			rec.err("chain.stub."+img.name, err)
+		}
+	}
+	for _, d := range []int{1, 5, 10, 20} {
+		if err := r.depth(d); err != nil {
+			rec.err(fmt.Sprintf("chain.depth_%d.error", d), err)
+		}
+	}
+	for _, img := range []chainImage{r.imgA, r.imgB} {
+		r.container(img)
+	}
+	top := r.vhdx[r.imgA.layers[len(r.imgA.layers)-1]]
+	if !concurrency(ctx, r.s, &vhdxBackend{dir: filepath.Join(r.dir, "conc-volume"), guestFS: "NTFS", base: top}, 256, 10*time.Minute, false) {
+		return fmt.Errorf("256 volume pods over the 20 layer chain stalled")
+	}
+	if stub, ok := r.stubs[r.imgA.name]; ok {
+		for _, attach := range []string{"unionfs_api", "wcifs_api_files", "prepare_layer"} {
+			cb := &chainRootfsBackend{dir: filepath.Join(r.dir, "conc-rootfs-"+attach), top: top, layers: stub, attach: attach}
+			concurrencyPrefix = "rootfs_" + attach + "."
+			ok := concurrency(ctx, r.s, cb, 256, 10*time.Minute, true)
+			concurrencyPrefix = ""
+			if !ok {
+				return fmt.Errorf("256 containers over the 20 layer chain stalled")
+			}
+		}
+	}
+	rec.err("chain.gc.result", r.gc())
+	return nil
+}
+
+// newChainRun lays out images A and B and writes every layer's delta hives.
+func newChainRun(ctx context.Context, c config, rec *recorder) (*chainRun, error) {
+	host, err := setup(c, rec, "NTFS")
+	if err != nil {
+		return nil, err
 	}
 	r := &chainRun{ctx: ctx, s: &session{rec: rec, host: host, readTime: c.readTime}, c: c, dir: host.dir,
 		parent: map[string]string{}, vhdx: map[string]string{}, hives: map[string]string{},
@@ -271,7 +319,7 @@ func runChain(ctx context.Context, c config, rec *recorder) error {
 		}
 		d := filepath.Join(r.deltas, l)
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			return err
+			return nil, err
 		}
 		for _, hv := range chainHives {
 			key := ""
@@ -279,47 +327,12 @@ func runChain(ctx context.Context, c config, rec *recorder) error {
 				key = benchKey + `\` + l
 			}
 			if err := writeDeltaHive(filepath.Join(d, hv.delta), key); err != nil {
-				return fmt.Errorf("delta hive %s of %s: %w", hv.delta, l, err)
+				return nil, fmt.Errorf("delta hive %s of %s: %w", hv.delta, l, err)
 			}
 		}
 	}
 	rec.set("chain.delta_hives_bytes_per_layer", dirBytes(filepath.Join(r.deltas, "a01")))
-
-	r.cimStore()
-	r.legacyStore()
-	if err := r.vhdxStore(); err != nil {
-		return err
-	}
-	for _, img := range []chainImage{r.imgA, r.imgB} {
-		if err := r.buildStub(img); err != nil {
-			rec.err("chain.stub."+img.name, err)
-		}
-	}
-	for _, d := range []int{1, 5, 10, 20} {
-		if err := r.depth(d); err != nil {
-			rec.err(fmt.Sprintf("chain.depth_%d.error", d), err)
-		}
-	}
-	for _, img := range []chainImage{r.imgA, r.imgB} {
-		r.container(img)
-	}
-	top := r.vhdx[r.imgA.layers[len(r.imgA.layers)-1]]
-	if !concurrency(ctx, r.s, &vhdxBackend{dir: filepath.Join(r.dir, "conc-volume"), guestFS: "NTFS", base: top}, 256, 10*time.Minute, false) {
-		return fmt.Errorf("256 volume pods over the 20 layer chain stalled")
-	}
-	if stub, ok := r.stubs[r.imgA.name]; ok {
-		for _, attach := range []string{"unionfs_api", "wcifs_api_files", "prepare_layer"} {
-			cb := &chainRootfsBackend{dir: filepath.Join(r.dir, "conc-rootfs-"+attach), top: top, layers: stub, attach: attach}
-			concurrencyPrefix = "rootfs_" + attach + "."
-			ok := concurrency(ctx, r.s, cb, 256, 10*time.Minute, true)
-			concurrencyPrefix = ""
-			if !ok {
-				return fmt.Errorf("256 containers over the 20 layer chain stalled")
-			}
-		}
-	}
-	rec.err("chain.gc.result", r.gc())
-	return nil
+	return r, nil
 }
 
 // vhdxStore unpacks every layer into its own VHDX: the base into a new
@@ -365,6 +378,9 @@ func (r *chainRun) vhdxStore() error {
 		return err
 	}
 	rec.set("chain.vhdx.store_bytes_a", dirBytes(store))
+	if r.onlyA {
+		return nil
+	}
 	if err := unpack("chain.vhdx.unpack_b_unshared", r.imgB.layers[5:]); err != nil {
 		return err
 	}
@@ -405,6 +421,10 @@ func (r *chainRun) cimStore() {
 		return
 	}
 	rec.set("chain.cim.store_bytes_a", dirBytes(store))
+	if r.onlyA {
+		r.cimTop = filepath.Join(cims, r.imgA.layers[len(r.imgA.layers)-1]+".cim")
+		return
+	}
 	if err := unpack("chain.cim.unpack_b_unshared", r.imgB.layers[5:]); err != nil {
 		rec.err("chain.cim.error", err)
 		return
@@ -446,6 +466,12 @@ func (r *chainRun) legacyStore() {
 		rec.err("chain.legacy.error", err)
 	} else {
 		rec.set("chain.legacy.store_bytes_a", dirBytes(store))
+		if r.onlyA {
+			for i := len(r.imgA.layers) - 1; i >= 0; i-- {
+				r.legacyChain = append(r.legacyChain, filepath.Join(store, r.imgA.layers[i]))
+			}
+			return
+		}
 		if err := unpack("chain.legacy.unpack_b_unshared", r.imgB.layers[5:]); err != nil {
 			rec.err("chain.legacy.error", err)
 		} else {
@@ -689,6 +715,9 @@ type chainRootfsBackend struct {
 	// HcsAttachOverlayFilter over the stub's Files, as hcsshim mounts CIMs)
 	// or wcifs_api_files (WCIFS through the same call over Files).
 	attach string
+	// limit, when set, caps the pods between activate and the end of the
+	// attach, as a shim would cap its mounts in flight.
+	limit chan struct{}
 }
 
 func (b *chainRootfsBackend) prepare(ctx context.Context, s *session) error   { return nil }
@@ -709,6 +738,13 @@ func (b *chainRootfsBackend) newPod(ctx context.Context, name string) (*pod, []p
 	}
 	phases = append(phases, phase{"create_child", since(t)})
 	di := hcsshim.DriverInfo{HomeDir: b.dir}
+	if b.limit != nil {
+		t = now()
+		progress(ctx, "cap_wait")
+		b.limit <- struct{}{}
+		defer func() { <-b.limit }()
+		phases = append(phases, phase{"cap_wait", since(t)})
+	}
 	t = now()
 	progress(ctx, "activate")
 	if err := hcsshim.ActivateLayer(di, name); err != nil {
