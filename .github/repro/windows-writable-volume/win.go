@@ -184,21 +184,32 @@ func cloneFile(src, dst string) error {
 			return fmt.Errorf("FSCTL_SET_SPARSE %s: %w", dst, err)
 		}
 	}
+	// Clone ranges must start and end on cluster boundaries, so the tail is
+	// cloned as a whole cluster and the file is then cut back to its size,
+	// as microsoft/CopyOnWrite does.
 	size := fi.Size()
-	if err := d.Truncate(size); err != nil {
+	cluster, err := clusterSize(dst)
+	if err != nil {
+		return err
+	}
+	rounded := (size + cluster - 1) / cluster * cluster
+	if err := d.Truncate(rounded); err != nil {
 		return err
 	}
 	const chunk = 1 << 30
-	for off := int64(0); off < size; off += chunk {
+	for off := int64(0); off < rounded; off += chunk {
 		in := struct {
 			FileHandle       windows.Handle
 			SourceFileOffset int64
 			TargetFileOffset int64
 			ByteCount        int64
-		}{windows.Handle(s.Fd()), off, off, min(chunk, size-off)}
+		}{windows.Handle(s.Fd()), off, off, min(chunk, rounded-off)}
 		if err := windows.DeviceIoControl(windows.Handle(d.Fd()), fsctlDuplicateExtentsToFile, (*byte)(unsafe.Pointer(&in)), uint32(unsafe.Sizeof(in)), nil, 0, &n, nil); err != nil {
 			return fmt.Errorf("FSCTL_DUPLICATE_EXTENTS_TO_FILE %s -> %s at %d: %w", src, dst, off, err)
 		}
+	}
+	if err := d.Truncate(size); err != nil {
+		return err
 	}
 	ok = true
 	return nil
@@ -347,3 +358,19 @@ func guestCounters(volume string) (diskPerformance, string, error) {
 	p, err = deviceCounters(disk)
 	return p, "disk " + disk, err
 }
+
+// clusterSize is the cluster size of the volume holding path.
+func clusterSize(path string) (int64, error) {
+	buf := make([]uint16, windows.MAX_PATH)
+	if err := windows.GetVolumePathName(windows.StringToUTF16Ptr(path), &buf[0], uint32(len(buf))); err != nil {
+		return 0, err
+	}
+	var spc, bps, free, total uint32
+	r, _, err := procGetDiskFreeSpaceW.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&spc)), uintptr(unsafe.Pointer(&bps)), uintptr(unsafe.Pointer(&free)), uintptr(unsafe.Pointer(&total)))
+	if r == 0 {
+		return 0, err
+	}
+	return int64(spc) * int64(bps), nil
+}
+
+var procGetDiskFreeSpaceW = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetDiskFreeSpaceW")

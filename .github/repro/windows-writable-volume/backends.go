@@ -527,7 +527,7 @@ func concurrency(ctx context.Context, s *session, b backend, n int, stall time.D
 				if got, err = readAt(p.file(), 0, 4096); err == nil && !bytes.Equal(got, want) {
 					err = errors.New("image file contents differ")
 				}
-				if err == nil && containers {
+				if err == nil && containers && p.layers != nil {
 					var cph []phase
 					cph, err = startContainer(pctx, p)
 					ph = append(ph, cph...)

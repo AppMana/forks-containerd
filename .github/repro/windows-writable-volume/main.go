@@ -40,7 +40,7 @@ func main() {
 	var c config
 	var conc string
 	flag.StringVar(&c.mode, "mode", "bench", "bench or rootfs")
-	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, ntfs-chain, refs-diff, refs-host-clone, cimfs or wcifs")
+	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, ntfs-chain, refs-diff, refs-host-clone, refs-clone-tree, cimfs or wcifs")
 	flag.StringVar(&c.hostVHDX, "host-vhdx", "", "VHDX file to create for the dedicated host volume")
 	flag.StringVar(&c.host, "host", "vhdx", "vhdx: a dedicated host volume in -host-vhdx; dir: -dir on the volume that holds it")
 	flag.StringVar(&c.hostFS, "host-fs", "", "file system of the dedicated host volume, instead of the candidate's")
@@ -118,7 +118,7 @@ func setup(c config, rec *recorder, fs string) (*hostVolume, error) {
 func runBench(ctx context.Context, c config, rec *recorder) error {
 	rec.set("candidate", c.candidate)
 	fs := "NTFS"
-	if c.candidate == "refs-host-clone" {
+	if c.candidate == "refs-host-clone" || c.candidate == "refs-clone-tree" {
 		fs = "ReFS"
 	}
 	host, err := setup(c, rec, fs)
@@ -138,6 +138,8 @@ func runBench(ctx context.Context, c config, rec *recorder) error {
 		b = &vhdxBackend{dir: host.dir, guestFS: "NTFS", clone: true, layer: c.layer, size: c.size}
 	case "cimfs":
 		b = &cimBackend{dir: host.dir, layer: c.layer, size: c.size}
+	case "refs-clone-tree":
+		b = &refsTreeBackend{wcifsBackend: wcifsBackend{dir: host.dir, layer: c.layer, size: c.size}}
 	case "wcifs":
 		b = &wcifsBackend{dir: host.dir, layer: c.layer, size: c.size}
 	default:
