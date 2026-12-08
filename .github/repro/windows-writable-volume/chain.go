@@ -308,9 +308,14 @@ func runChain(ctx context.Context, c config, rec *recorder) error {
 		return fmt.Errorf("256 volume pods over the 20 layer chain stalled")
 	}
 	if stub, ok := r.stubs[r.imgA.name]; ok {
-		cb := &chainRootfsBackend{dir: filepath.Join(r.dir, "conc-rootfs"), top: top, layers: stub}
-		if !concurrency(ctx, r.s, cb, 256, 10*time.Minute, true) {
-			return fmt.Errorf("256 containers over the 20 layer chain stalled")
+		for _, overlay := range []bool{false, true} {
+			cb := &chainRootfsBackend{dir: filepath.Join(r.dir, fmt.Sprintf("conc-rootfs-%v", overlay)), top: top, layers: stub, overlayAPI: overlay}
+			concurrencyPrefix = fmt.Sprintf("rootfs_overlay_api_%v.", overlay)
+			ok := concurrency(ctx, r.s, cb, 256, 10*time.Minute, true)
+			concurrencyPrefix = ""
+			if !ok {
+				return fmt.Errorf("256 containers over the 20 layer chain stalled")
+			}
 		}
 	}
 	rec.err("chain.gc.result", r.gc())
@@ -680,6 +685,9 @@ type chainRootfsBackend struct {
 	dir    string
 	top    string
 	layers []hcsshim.Layer
+	// overlayAPI attaches WCIFS through HcsAttachOverlayFilter instead of
+	// PrepareLayer.
+	overlayAPI bool
 }
 
 func (b *chainRootfsBackend) prepare(ctx context.Context, s *session) error   { return nil }
@@ -708,18 +716,24 @@ func (b *chainRootfsBackend) newPod(ctx context.Context, name string) (*pod, []p
 	phases = append(phases, phase{"activate", since(t)})
 	t = now()
 	progress(ctx, "prepare")
-	if err := hcsshim.PrepareLayer(di, name, []string{b.layers[0].Path}); err != nil {
-		hcsshim.DeactivateLayer(di, name)
-		return nil, phases, err
-	}
-	phases = append(phases, phase{"prepare", since(t)})
 	vol, err := hcsshim.GetLayerMountPath(di, name)
 	if err != nil {
-		hcsshim.UnprepareLayer(di, name)
 		hcsshim.DeactivateLayer(di, name)
 		return nil, phases, err
 	}
 	p.root = strings.TrimSuffix(vol, `\`) + `\`
+	if b.overlayAPI {
+		ld := computestorage.LayerData{Layers: []computestorage.Layer{{Id: b.layers[0].ID, Path: b.layers[0].Path}}}
+		ld.FilterType = "WCIFS"
+		err = computestorage.AttachOverlayFilter(ctx, p.root, ld)
+	} else {
+		err = hcsshim.PrepareLayer(di, name, []string{b.layers[0].Path})
+	}
+	if err != nil {
+		hcsshim.DeactivateLayer(di, name)
+		return nil, phases, err
+	}
+	phases = append(phases, phase{"prepare", since(t)})
 	p.volume = p.root
 	p.layerFolder = p.dir
 	p.layers = b.layers
@@ -730,7 +744,13 @@ func (b *chainRootfsBackend) removePod(ctx context.Context, p *pod) ([]phase, er
 	di := hcsshim.DriverInfo{HomeDir: b.dir}
 	var phases []phase
 	t := now()
-	if err := hcsshim.UnprepareLayer(di, p.name); err != nil {
+	var err error
+	if b.overlayAPI {
+		err = computestorage.DetachOverlayFilter(ctx, p.root, "WCIFS")
+	} else {
+		err = hcsshim.UnprepareLayer(di, p.name)
+	}
+	if err != nil {
 		return phases, err
 	}
 	if err := hcsshim.DeactivateLayer(di, p.name); err != nil {
