@@ -58,6 +58,7 @@ var (
 	procCopyFileW                              = modkernel32.NewProc("CopyFileW")
 	procCreatePseudoConsole                    = modkernel32.NewProc("CreatePseudoConsole")
 	procCreateRemoteThread                     = modkernel32.NewProc("CreateRemoteThread")
+	procCreateSemaphoreW                       = modkernel32.NewProc("CreateSemaphoreW")
 	procGetActiveProcessorCount                = modkernel32.NewProc("GetActiveProcessorCount")
 	procGetActiveProcessorGroupCount           = modkernel32.NewProc("GetActiveProcessorGroupCount")
 	procGetProcessAffinityMask                 = modkernel32.NewProc("GetProcessAffinityMask")
@@ -68,6 +69,7 @@ var (
 	procOpenJobObjectW                         = modkernel32.NewProc("OpenJobObjectW")
 	procQueryInformationJobObject              = modkernel32.NewProc("QueryInformationJobObject")
 	procQueryIoRateControlInformationJobObject = modkernel32.NewProc("QueryIoRateControlInformationJobObject")
+	procReleaseSemaphore                       = modkernel32.NewProc("ReleaseSemaphore")
 	procResizePseudoConsole                    = modkernel32.NewProc("ResizePseudoConsole")
 	procSearchPathW                            = modkernel32.NewProc("SearchPathW")
 	procSetIoRateControlInformationJobObject   = modkernel32.NewProc("SetIoRateControlInformationJobObject")
@@ -263,6 +265,15 @@ func CreateRemoteThread(process windows.Handle, sa *windows.SecurityAttributes, 
 	return
 }
 
+func CreateSemaphore(sa *windows.SecurityAttributes, initialCount int32, maximumCount int32, name *uint16) (handle windows.Handle, err error) {
+	r0, _, e1 := syscall.SyscallN(procCreateSemaphoreW.Addr(), uintptr(unsafe.Pointer(sa)), uintptr(initialCount), uintptr(maximumCount), uintptr(unsafe.Pointer(name)))
+	handle = windows.Handle(r0)
+	if handle == 0 {
+		err = errnoErr(e1)
+	}
+	return
+}
+
 func GetActiveProcessorCount(groupNumber uint16) (amount uint32) {
 	r0, _, _ := syscall.SyscallN(procGetActiveProcessorCount.Addr(), uintptr(groupNumber))
 	amount = uint32(r0)
@@ -335,6 +346,14 @@ func QueryIoRateControlInformationJobObject(jobHandle windows.Handle, volumeName
 	r0, _, e1 := syscall.SyscallN(procQueryIoRateControlInformationJobObject.Addr(), uintptr(jobHandle), uintptr(unsafe.Pointer(volumeName)), uintptr(unsafe.Pointer(ioRateControlInfo)), uintptr(unsafe.Pointer(infoBlockCount)))
 	ret = uint32(r0)
 	if ret == 0 {
+		err = errnoErr(e1)
+	}
+	return
+}
+
+func ReleaseSemaphore(semaphore windows.Handle, releaseCount int32, previousCount *int32) (err error) {
+	r1, _, e1 := syscall.SyscallN(procReleaseSemaphore.Addr(), uintptr(semaphore), uintptr(releaseCount), uintptr(unsafe.Pointer(previousCount)))
+	if r1 == 0 {
 		err = errnoErr(e1)
 	}
 	return

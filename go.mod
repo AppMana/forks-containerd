@@ -163,4 +163,4 @@ require (
 	tags.cncf.io/container-device-interface/specs-go v1.1.0 // indirect
 )
 
-replace github.com/Microsoft/hcsshim => github.com/AppMana/forks-hcsshim v0.15.1-0.20261208231806-58f4fa6730b4
+replace github.com/Microsoft/hcsshim => github.com/AppMana/forks-hcsshim v0.15.1-0.20261208235534-28d2de090346

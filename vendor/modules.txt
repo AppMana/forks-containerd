@@ -24,7 +24,7 @@ github.com/Microsoft/go-winio/pkg/fs
 github.com/Microsoft/go-winio/pkg/guid
 github.com/Microsoft/go-winio/pkg/security
 github.com/Microsoft/go-winio/vhd
-# github.com/Microsoft/hcsshim v0.15.0 => github.com/AppMana/forks-hcsshim v0.15.1-0.20261208231806-58f4fa6730b4
+# github.com/Microsoft/hcsshim v0.15.0 => github.com/AppMana/forks-hcsshim v0.15.1-0.20261208235534-28d2de090346
 ## explicit; go 1.26.8
 github.com/Microsoft/hcsshim
 github.com/Microsoft/hcsshim/cmd/containerd-shim-runhcs-v1/options
@@ -1015,4 +1015,4 @@ tags.cncf.io/container-device-interface/pkg/parser
 # tags.cncf.io/container-device-interface/specs-go v1.1.0
 ## explicit; go 1.19
 tags.cncf.io/container-device-interface/specs-go
-# github.com/Microsoft/hcsshim => github.com/AppMana/forks-hcsshim v0.15.1-0.20261208231806-58f4fa6730b4
+# github.com/Microsoft/hcsshim => github.com/AppMana/forks-hcsshim v0.15.1-0.20261208235534-28d2de090346
