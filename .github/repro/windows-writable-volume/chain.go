@@ -136,6 +136,12 @@ func mergeHives(paths []string, out string) error {
 // synthLayer is the tar of layer name over prev, its delta hives read from
 // hives.
 func synthLayer(name, prev, hives string) io.ReadCloser {
+	return synthLayerData(name, prev, hives, 0)
+}
+
+// synthLayerData is synthLayer that, with dataSize above zero, also carries
+// Files/data/blob.bin, dataSize bytes of the image's random data stream.
+func synthLayerData(name, prev, hives string, dataSize int64) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
 		pw.CloseWithError(func() error {
@@ -162,6 +168,14 @@ func synthLayer(name, prev, hives string) io.ReadCloser {
 			rng := rand.NewChaCha8(seed)
 			for i := range chainFiles {
 				if err := file(fmt.Sprintf("Files/%s/f%d", name, i), chainFileSize, rng); err != nil {
+					return err
+				}
+			}
+			if dataSize > 0 {
+				if err := dir("Files/" + dataDir + "/"); err != nil {
+					return err
+				}
+				if err := file("Files/"+dataDir+"/"+dataFile, dataSize, rand.NewChaCha8(dataSeed)); err != nil {
 					return err
 				}
 			}

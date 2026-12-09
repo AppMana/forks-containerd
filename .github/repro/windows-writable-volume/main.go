@@ -34,12 +34,23 @@ type config struct {
 	readTime                                   time.Duration
 	concurrency                                []int
 	containers                                 bool
+	// The lifecycle mode's snapshotter, the containerd and runhcs shim built
+	// for it, the registry, and a work directory off the host volume.
+	snapshotter, containerd, shim, registry, work string
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "helper" {
+		if err := runHelper(os.Args[2:]); err != nil {
+			fmt.Println("FAIL:", err)
+			os.Exit(1)
+		}
+		fmt.Println("OK")
+		return
+	}
 	var c config
 	var conc string
-	flag.StringVar(&c.mode, "mode", "bench", "bench, rootfs, chain, chainstart-backends, chainstart-caps, refsoverlay, winfsp or prepareprof")
+	flag.StringVar(&c.mode, "mode", "bench", "bench, rootfs, chain, chainstart-backends, chainstart-caps, refsoverlay, winfsp, prepareprof or lifecycle")
 	flag.StringVar(&c.candidate, "candidate", "", "ntfs-diff, ntfs-chain, refs-diff, refs-host-clone, refs-clone-tree, cimfs or wcifs")
 	flag.StringVar(&c.hostVHDX, "host-vhdx", "", "VHDX file to create for the dedicated host volume")
 	flag.StringVar(&c.host, "host", "vhdx", "vhdx: a dedicated host volume in -host-vhdx; dir: -dir on the volume that holds it")
@@ -51,6 +62,11 @@ func main() {
 	flag.DurationVar(&c.readTime, "read-time", 10*time.Second, "duration of each read test")
 	flag.BoolVar(&c.containers, "containers", false, "start a process-isolated container on each pod in the concurrency test")
 	flag.StringVar(&conc, "concurrency", "64,128,256", "pod counts for the concurrency test")
+	flag.StringVar(&c.snapshotter, "snapshotter", "", "lifecycle: vhdx, cimfs or windows")
+	flag.StringVar(&c.containerd, "containerd", "", "lifecycle: containerd.exe built for the snapshotter")
+	flag.StringVar(&c.shim, "shim", "", "lifecycle: containerd-shim-runhcs-v1.exe built for the snapshotter")
+	flag.StringVar(&c.registry, "registry", "", "lifecycle: distribution registry.exe")
+	flag.StringVar(&c.work, "work", "", "lifecycle: work directory off the host volume, for the registry, the image build and logs")
 	flag.Parse()
 	for _, f := range strings.Split(conc, ",") {
 		n, err := strconv.Atoi(f)
@@ -75,6 +91,8 @@ func main() {
 		err = runPrepareProfile(context.Background(), c, rec)
 	case "chain":
 		err = runChain(context.Background(), c, rec)
+	case "lifecycle":
+		err = runLifecycle(context.Background(), c, rec)
 	case "chainstart-backends", "chainstart-caps", "chainstart-backends-late", "chainstart-caps-late":
 		err = runChainStart(context.Background(), c, rec)
 	default:

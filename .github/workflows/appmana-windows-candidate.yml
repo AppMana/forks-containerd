@@ -272,13 +272,70 @@ jobs:
     env:
       GOWORK: 'off'
     steps:
+      # The bench module builds the containerd client from this tree.
       - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/repro
       - uses: actions/setup-go@v5
         with:
           go-version-file: .github/repro/windows-writable-volume/go.mod
           cache: false
+      # The lifecycle modes build containerd and the runhcs shim with AppMana's
+      # Go, as the candidate build does: its os.RemoveAll removes directories
+      # directly under the \\?\Volume{...}\ roots of mounted layers
+      # (golang/go#83710).
+      - name: Install AppMana Go
+        if: startsWith(matrix.mode, 'lifecycle-')
+        shell: bash
+        env:
+          GO_VERSION: go1.27.4-appmana.1
+          GO_SHA256: 5d14175f531b02bb43a81d3c92e10b14629fbbf8bb0af64b31afee80c1cec18a
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$GO_VERSION" -R AppMana/forks-go -p "$GO_VERSION.windows-amd64.zip" -D "$RUNNER_TEMP"
+          echo "$GO_SHA256  $RUNNER_TEMP/$GO_VERSION.windows-amd64.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/$GO_VERSION.windows-amd64.zip" -d "$RUNNER_TEMP/goroot"
+          echo "$RUNNER_TEMP/goroot/go/bin" >>"$GITHUB_PATH"
+          echo GOTOOLCHAIN=local >>"$GITHUB_ENV"
+      # vhdx snapshotter, differ and mount type, and the legacy windows
+      # snapshotter, with the forks-hcsshim feat/vhdx-layers shim it links.
+      - uses: actions/checkout@v4
+        if: matrix.mode == 'lifecycle-vhdx' || matrix.mode == 'lifecycle-windows'
+        with:
+          repository: AppMana/forks-containerd
+          ref: 06240d4ec175253adcb63952addfde80ee584dbd
+          path: lc-containerd
+      # The cimfs snapshotter and differ, with hcsshim v0.15.0-appmana.post.2.
+      - uses: actions/checkout@v4
+        if: matrix.mode == 'lifecycle-cimfs'
+        with:
+          repository: AppMana/forks-containerd
+          ref: e5524374b45c145396a324609ee3aac690899f61
+          path: lc-containerd
+      - name: Build containerd, its runhcs shim and the registry
+        if: startsWith(matrix.mode, 'lifecycle-')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:RUNNER_TEMP 'lcbin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          go version
+          git -C lc-containerd log -1 --format='containerd %H %s'
+          go -C lc-containerd build -mod=vendor -trimpath -o "$bin\containerd.exe" ./cmd/containerd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The shim from the hcsshim module containerd links, as
+          # script/build-windows-candidate builds it.
+          $json = go -C lc-containerd mod download -json github.com/Microsoft/hcsshim
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mod = ($json -join "`n") | ConvertFrom-Json
+          "hcsshim $($mod.Path) $($mod.Version) $($mod.Dir)"
+          go -C $mod.Dir build -mod=readonly -trimpath -o "$bin\containerd-shim-runhcs-v1.exe" ./cmd/containerd-shim-runhcs-v1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:GOBIN = $bin
+          go install github.com/distribution/distribution/v3/cmd/registry@v3.1.4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$bin\containerd.exe" --version
+          go version -m "$bin\containerd.exe" | Select-String -Pattern 'hcsshim'
+          go version -m "$bin\containerd-shim-runhcs-v1.exe" | Select-String -Pattern '^\s+(path|mod)\s'
       - name: Fetch the Nano Server base layer by digest
         shell: pwsh
         run: |
@@ -348,6 +405,11 @@ jobs:
           "host volume VHDX on ${drive}:"
           $mode = '${{ matrix.mode }}'
           $runArgs = if ($mode -in 'rootfs', 'chain', 'chainstart-backends', 'chainstart-caps', 'chainstart-backends-late', 'chainstart-caps-late', 'refsoverlay', 'winfsp', 'prepareprof') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
+          if ($mode -like 'lifecycle-*') {
+            $bin = Join-Path $env:RUNNER_TEMP 'lcbin'
+            $runArgs = @('-mode', 'lifecycle', '-snapshotter', $mode.Substring('lifecycle-'.Length), '-containerd', "$bin\containerd.exe",
+              '-shim', "$bin\containerd-shim-runhcs-v1.exe", '-registry', "$bin\registry.exe", '-work', (Join-Path $env:RUNNER_TEMP 'lc'))
+          }
           $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
             '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
           if ('${{ inputs.bench-containers }}' -eq 'true') { $runArgs += @('-containers') }
@@ -373,6 +435,9 @@ jobs:
           path: |
             ${{ runner.temp }}/results.json*
             ${{ runner.temp }}/etw/*.csv
+            ${{ runner.temp }}/lc/*.log
+            ${{ runner.temp }}/lc/*.toml
+            ${{ runner.temp }}/lc/*.yml
           if-no-files-found: warn
   linux:
     needs: version

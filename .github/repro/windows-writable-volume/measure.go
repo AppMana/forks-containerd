@@ -80,6 +80,9 @@ type session struct {
 	rec      *recorder
 	host     *hostVolume
 	readTime time.Duration
+	// last is the counter delta of the last measured call, right after its
+	// flush.
+	last map[string]any
 }
 
 type counters struct {
@@ -165,7 +168,8 @@ func (s *session) measured(key, guestVolume, backing string, fn func() error) er
 	if err != nil {
 		return err
 	}
-	s.rec.set(key+".io", delta(before, after))
+	s.last = delta(before, after)
+	s.rec.set(key+".io", s.last)
 	time.Sleep(5 * time.Second)
 	if err := s.flushAll(guestVolume); err != nil {
 		return err
