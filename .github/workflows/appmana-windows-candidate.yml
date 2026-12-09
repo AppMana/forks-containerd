@@ -17,6 +17,9 @@ on:
       bench-defender:
         description: Defender real-time monitoring, on or off
         default: '["on"]'
+      bench-skip-io:
+        description: Skip the winfuse mode's throughput measurements when not empty
+        default: ''
 permissions:
   contents: read
 env:
@@ -349,14 +352,22 @@ jobs:
           "Secure Boot: " + $(try { Confirm-SecureBootUEFI } catch { "unavailable: $_" })
           bcdedit /enum '{current}' | Select-String -Pattern 'testsigning|nointegritychecks|hypervisorlaunchtype'
           Get-CimInstance Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard | Format-List SecurityServicesRunning, VirtualizationBasedSecurityStatus, CodeIntegrityPolicyEnforcementStatus
-          $sys = @(Get-ChildItem "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.sys", "$env:ProgramFiles\WinFuse\bin\*.sys")
+          # The latest WinFsp's driver, unpacked without installing, for comparison.
+          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } https://api.github.com/repos/winfsp/winfsp/releases/latest
+          $asset = $rel.assets | Where-Object name -like '*.msi' | Select-Object -First 1
+          $latest = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest $asset.browser_download_url -OutFile $latest
+          $unpacked = Join-Path $env:RUNNER_TEMP 'winfsp-latest'
+          Start-Process msiexec -ArgumentList '/a', $latest, '/qn', "TARGETDIR=$unpacked" -Wait
+          "latest WinFsp $($rel.tag_name)"
+          $sys = @(Get-ChildItem "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.sys", "$env:ProgramFiles\WinFuse\bin\*.sys") + @(Get-ChildItem -Recurse $unpacked -Filter winfsp-x64.sys)
           foreach ($f in $sys) {
             $sig = Get-AuthenticodeSignature $f.FullName
-            "$($f.Name): $($sig.Status) $($sig.StatusMessage)"
+            "$($f.FullName): $($sig.Status) $($sig.StatusMessage)"
             "  signer: $($sig.SignerCertificate.Subject)"
             "  issuer: $($sig.SignerCertificate.Issuer)"
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
-            if ($signtool) { & $signtool.FullName verify /kp /all /v $f.FullName 2>&1 | Select-String -Pattern 'Issued to|Successfully|Error|Number of|Signing Certificate Chain|Signature Index|Hash of file' }
+            if ($signtool) { & $signtool.FullName verify /pa /all /v $f.FullName 2>&1 | Select-String -Pattern 'Signature Index|Issued to|Successfully|Error|Number of' }
           }
           Get-ItemProperty HKLM:\SOFTWARE\WOW6432Node\WinFsp\Fsext | Format-List
           sc.exe qc WinFuse
@@ -393,6 +404,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cl exit $LASTEXITCODE" }
           Copy-Item "$fuse\bin\fuse3-x64.dll" $out
           "WWV_MEMFS_FUSE3=$out\memfs-fuse3.exe" | Out-File -Append $env:GITHUB_ENV
+          "WWV_SKIP_IO=${{ inputs.bench-skip-io }}" | Out-File -Append $env:GITHUB_ENV
       - name: Allow the container filters on Dev Drives
         if: matrix.host == 'devdrive'
         shell: pwsh

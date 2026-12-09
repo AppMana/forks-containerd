@@ -24,6 +24,9 @@ var (
 	modfltlib            = windows.NewLazySystemDLL("fltlib.dll")
 	procFilterAttach     = modfltlib.NewProc("FilterAttach")
 	procFilterDetach     = modfltlib.NewProc("FilterDetach")
+	procFilterVolFirst   = modfltlib.NewProc("FilterVolumeFindFirst")
+	procFilterVolNext    = modfltlib.NewProc("FilterVolumeFindNext")
+	procFilterVolClose   = modfltlib.NewProc("FilterVolumeFindClose")
 	procNtQueryVolumeInf = modntdll.NewProc("NtQueryVolumeInformationFile")
 )
 
@@ -154,10 +157,48 @@ func filterAttach(rec *recorder, key, filter, vol string) {
 	rec.set(key+".filter_attach."+filter, res)
 }
 
-// probeVolume records the facts of the volume under root and which
-// container filters the filter manager attaches to vol.
+// fltFileSystemTypes names FLT_FILESYSTEM_TYPE, the type the filter
+// manager gives a volume from the driver that mounted it and passes to
+// each minifilter's InstanceSetup.
+var fltFileSystemTypes = []string{"UNKNOWN", "RAW", "NTFS", "FAT", "CDFS", "UDFS", "LANMAN", "WEBDAV", "RDPDR", "NFS",
+	"MS_NETWARE", "NETWARE", "BSUDF", "MUP", "RSFX", "ROXIO_UDF1", "ROXIO_UDF2", "ROXIO_UDF3", "TACIT", "FS_REC",
+	"INCD", "INCD_FAT", "EXFAT", "PSFS", "GPFS", "NPFS", "MSFS", "CSVFS", "REFS", "OPENAFS", "CIMFS"}
+
+// fltVolumes lists the filter manager's volumes and their file system types.
+func fltVolumes() []string {
+	var out []string
+	buf := make([]byte, 4096)
+	var n uint32
+	var h windows.Handle
+	r, _, _ := procFilterVolFirst.Call(1, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&h)))
+	if r != 0 {
+		return []string{fmt.Sprintf("FilterVolumeFindFirst 0x%08x", uint32(r))}
+	}
+	defer procFilterVolClose.Call(uintptr(h))
+	for {
+		// FILTER_VOLUME_STANDARD_INFORMATION: NextEntryOffset, Flags, FrameID,
+		// FileSystemType, FilterVolumeNameLength, FilterVolumeName.
+		t := *(*uint32)(unsafe.Pointer(&buf[12]))
+		l := *(*uint16)(unsafe.Pointer(&buf[16]))
+		name := windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&buf[18])), l/2))
+		ts := fmt.Sprint(t)
+		if int(t) < len(fltFileSystemTypes) {
+			ts = fltFileSystemTypes[t]
+		}
+		out = append(out, name+"="+ts)
+		if r, _, _ := procFilterVolNext.Call(uintptr(h), 1, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&n))); r != 0 {
+			break
+		}
+	}
+	return out
+}
+
+// probeVolume records the facts of the volume under root, the filter
+// manager's volumes and their types, and which container filters the
+// filter manager attaches to vol.
 func probeVolume(rec *recorder, key, root, vol string) {
 	volumeFacts(rec, key, root)
+	rec.set(key+".flt_volumes", fltVolumes())
 	for _, f := range []string{"wcifs", "bindflt", "unionfs"} {
 		filterAttach(rec, key, f, vol)
 	}
@@ -211,6 +252,9 @@ func startUserModeFS(rec *recorder, key, root, exe string, args ...string) (*use
 // first 4 KiB write into the existing file and random 4 KiB writes after it,
 // and sequential and random reads.
 func ioTests(s *session, key, dir string) {
+	if os.Getenv("WWV_SKIP_IO") != "" {
+		return
+	}
 	rec := s.rec
 	f := filepath.Join(dir, "io.bin")
 	t := now()
@@ -384,7 +428,7 @@ func runWinFuse(ctx context.Context, c config, rec *recorder) error {
 			rec.err("probe."+strings.ToLower(fs)+".setup", err)
 			continue
 		}
-		probeVolume(rec, "probe."+strings.ToLower(fs), hv.volume, hv.volume)
+		probeVolume(rec, "probe."+strings.ToLower(fs), hv.volume, strings.TrimSuffix(hv.volume, `\`))
 	}
 	runMapped(rec, "probe.ntfs_host.mapped_dir", m.mountPath, m.scratch, m.layers, mustMkdir(filepath.Join(host.dir, "imgvol-host")))
 	ioTests(s, "io.ntfs_host", host.dir)
@@ -394,13 +438,13 @@ func runWinFuse(ctx context.Context, c config, rec *recorder) error {
 	memfs := filepath.Join(os.Getenv("ProgramFiles(x86)"), "WinFsp", "bin", "memfs-x64.exe")
 	sd := "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
 	for _, v := range []struct {
-		key, root string
-		args      []string
+		key, root, hcsRoot string
+		args               []string
 	}{
-		{"winfsp_disk_mountmgr", `W:\`, []string{"-i", "-n", "1000000", "-s", "4294967296", "-S", sd, "-m", `\\.\W:`}},
-		{"winfsp_disk_mountmgr_ntfs", `W:\`, []string{"-i", "-F", "NTFS", "-n", "1000000", "-s", "4294967296", "-S", sd, "-m", `\\.\W:`}},
-		{"winfsp_disk_drive", `W:\`, []string{"-i", "-F", "NTFS", "-n", "1000000", "-s", "4294967296", "-S", sd, "-m", `W:`}},
-		{"winfsp_network", `W:\`, []string{"-i", "-F", "NTFS", "-n", "1000000", "-s", "4294967296", "-S", sd, "-u", `\memfs\share`, "-m", `W:`}},
+		{"winfsp_disk_mountmgr", `W:\`, `W:\`, []string{"-i", "-n", "1000000", "-s", "4294967296", "-S", sd, "-m", `\\.\W:`}},
+		{"winfsp_disk_mountmgr_ntfs", `W:\`, `W:\`, []string{"-i", "-F", "NTFS", "-n", "1000000", "-s", "4294967296", "-S", sd, "-m", `\\.\W:`}},
+		{"winfsp_disk_drive", `W:\`, `W:\`, []string{"-i", "-F", "NTFS", "-n", "1000000", "-s", "4294967296", "-S", sd, "-m", `W:`}},
+		{"winfsp_network", `W:\`, `\\memfs\share\`, []string{"-i", "-F", "NTFS", "-n", "1000000", "-s", "4294967296", "-S", sd, "-u", `\memfs\share`, "-m", `W:`}},
 	} {
 		key := "probe." + v.key
 		u, err := startUserModeFS(rec, key, v.root, memfs, v.args...)
@@ -410,10 +454,10 @@ func runWinFuse(ctx context.Context, c config, rec *recorder) error {
 		}
 		probeVolume(rec, key, v.root, strings.TrimSuffix(v.root, `\`))
 		if v.key == "winfsp_disk_mountmgr_ntfs" {
-			hcsOnVolume(ctx, rec, key, v.root, c.layer, stub, m)
+			hcsOnVolume(ctx, rec, key, v.hcsRoot, c.layer, stub, m)
 			ioTests(s, "io.winfsp_memfs", v.root)
 		} else {
-			hcsOnVolume(ctx, rec, key, v.root, "", stub, m)
+			hcsOnVolume(ctx, rec, key, v.hcsRoot, "", stub, m)
 		}
 		u.stop()
 		waitGone(v.root)
@@ -426,13 +470,13 @@ func runWinFuse(ctx context.Context, c config, rec *recorder) error {
 		return errors.New("WWV_MEMFS_FUSE3 names no memfs-fuse3 build")
 	}
 	for _, v := range []struct {
-		key, root string
-		args      []string
+		key, root, hcsRoot string
+		args               []string
 	}{
-		{"winfuse_disk_mountmgr", `V:\`, []string{"-f", `\\.\V:`}},
-		{"winfuse_disk_mountmgr_ntfs", `V:\`, []string{"-f", `\\.\V:`, "-o", "FileSystemName=NTFS"}},
-		{"winfuse_disk_drive", `V:\`, []string{"-f", `V:`}},
-		{"winfuse_network", `V:\`, []string{"-f", `V:`, "-o", "VolumePrefix=/memfs/share"}},
+		{"winfuse_disk_mountmgr", `V:\`, `V:\`, []string{"-f", `\\.\V:`}},
+		{"winfuse_disk_mountmgr_ntfs", `V:\`, `V:\`, []string{"-f", `\\.\V:`, "-o", "FileSystemName=NTFS"}},
+		{"winfuse_disk_drive", `V:\`, `V:\`, []string{"-f", `V:`}},
+		{"winfuse_network", `V:\`, `\\memfs\share\`, []string{"-f", `V:`, "-o", "VolumePrefix=/memfs/share"}},
 	} {
 		key := "probe." + v.key
 		u, err := startUserModeFS(rec, key, v.root, fuse, v.args...)
@@ -445,10 +489,10 @@ func runWinFuse(ctx context.Context, c config, rec *recorder) error {
 		}
 		probeVolume(rec, key, v.root, strings.TrimSuffix(v.root, `\`))
 		if v.key == "winfuse_disk_mountmgr" {
-			hcsOnVolume(ctx, rec, key, v.root, c.layer, stub, m)
+			hcsOnVolume(ctx, rec, key, v.hcsRoot, c.layer, stub, m)
 			ioTests(s, "io.winfuse_memfs", v.root)
 		} else {
-			hcsOnVolume(ctx, rec, key, v.root, "", stub, m)
+			hcsOnVolume(ctx, rec, key, v.hcsRoot, "", stub, m)
 		}
 		u.stop()
 		waitGone(v.root)
