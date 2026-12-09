@@ -328,6 +328,67 @@ jobs:
           $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart', 'INSTALLLEVEL=1000' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec exit $($p.ExitCode)" }
           Get-ChildItem "${env:ProgramFiles(x86)}\WinFsp\bin"
+      - name: Install WinFsp 2020.2 Beta2 and WinFuse
+        if: matrix.mode == 'winfuse'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # WinFuse 0.2, the latest release, names WinFsp v1.8B2 as the
+          # version its Fsext interface requires.
+          foreach ($a in @(
+              @{ repo = 'winfsp/winfsp'; tag = 'v1.8B2'; name = 'winfsp-1.8.20221.msi' },
+              @{ repo = 'billziss-gh/winfuse'; tag = 'v0.2'; name = 'winfuse-0.2.20235-x64.msi' })) {
+            $msi = Join-Path $env:RUNNER_TEMP $a.name
+            Invoke-WebRequest "https://github.com/$($a.repo)/releases/download/$($a.tag)/$($a.name)" -OutFile $msi
+            $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart', 'INSTALLLEVEL=1000', '/l*v', "$msi.log" -Wait -PassThru
+            "$($a.name): msiexec exit $($p.ExitCode)"
+            if ($p.ExitCode -ne 0) { Get-Content "$msi.log" -Tail 80; throw "msiexec exit $($p.ExitCode)" }
+          }
+          "Secure Boot: " + $(try { Confirm-SecureBootUEFI } catch { "unavailable: $_" })
+          bcdedit /enum '{current}' | Select-String -Pattern 'testsigning|nointegritychecks|hypervisorlaunchtype'
+          Get-CimInstance Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard | Format-List SecurityServicesRunning, VirtualizationBasedSecurityStatus, CodeIntegrityPolicyEnforcementStatus
+          $sys = @(Get-ChildItem "${env:ProgramFiles(x86)}\WinFsp\bin\winfsp-x64.sys", "$env:ProgramFiles\WinFuse\bin\*.sys")
+          foreach ($f in $sys) {
+            $sig = Get-AuthenticodeSignature $f.FullName
+            "$($f.Name): $($sig.Status) $($sig.StatusMessage)"
+            "  signer: $($sig.SignerCertificate.Subject)"
+            "  issuer: $($sig.SignerCertificate.Issuer)"
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($signtool) { & $signtool.FullName verify /kp /v $f.FullName 2>&1 | Select-String -Pattern 'Issued to|Successfully|Error|Number of|Signing Certificate Chain' }
+          }
+          Get-ItemProperty HKLM:\SOFTWARE\WOW6432Node\WinFsp\Fsext | Format-List
+          sc.exe qc WinFuse
+          sc.exe start WinFuse
+          sc.exe query WinFuse
+          sc.exe query WinFsp
+          driverquery /fo csv | ConvertFrom-Csv | Where-Object { $_.'Module Name' -match 'winfsp|winfuse|wslfuse' } | Format-Table -AutoSize
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'winfuse|winfsp|wslfuse' -or $_.ProviderName -match 'CodeIntegrity|Service Control' } | Format-List TimeCreated, ProviderName, Id, Message
+          Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 50 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'winfuse|winfsp|wslfuse' } | Format-List TimeCreated, Id, Message
+          Get-ChildItem -Recurse "$env:ProgramFiles\WinFuse" | Select-Object -ExpandProperty FullName
+          $global:LASTEXITCODE = 0
+      - name: Build memfs-fuse3
+        if: matrix.mode == 'winfuse'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $src = "$env:ProgramFiles\WinFuse\samples\memfs-fuse3"
+          $fuse = "$env:ProgramFiles\WinFuse\opt\libfuse"
+          $out = Join-Path $env:RUNNER_TEMP 'memfs-fuse3'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $bat = Join-Path $out 'build.cmd'
+          Set-Content $bat @"
+          call "$vs\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /EHsc /O2 /MT /std:c++17 /I"$fuse\include\fuse3" /I"$src" "$src\memfs-fuse3.cpp" /Fo"$out\\" /Fe"$out\memfs-fuse3.exe" /link "$fuse\lib\fuse3-x64.lib"
+          "@
+          cmd /c $bat
+          if ($LASTEXITCODE -ne 0) { throw "cl exit $LASTEXITCODE" }
+          Copy-Item "$fuse\bin\fuse3-x64.dll" $out
+          "WWV_MEMFS_FUSE3=$out\memfs-fuse3.exe" | Out-File -Append $env:GITHUB_ENV
       - name: Allow the container filters on Dev Drives
         if: matrix.host == 'devdrive'
         shell: pwsh
@@ -347,7 +408,7 @@ jobs:
           $drive = (Get-Volume | Where-Object { $_.DriveLetter -in 'C', 'D' } | Sort-Object SizeRemaining -Descending | Select-Object -First 1).DriveLetter
           "host volume VHDX on ${drive}:"
           $mode = '${{ matrix.mode }}'
-          $runArgs = if ($mode -in 'rootfs', 'chain', 'chainstart-backends', 'chainstart-caps', 'chainstart-backends-late', 'chainstart-caps-late', 'refsoverlay', 'winfsp', 'prepareprof') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
+          $runArgs = if ($mode -in 'rootfs', 'chain', 'chainstart-backends', 'chainstart-caps', 'chainstart-backends-late', 'chainstart-caps-late', 'refsoverlay', 'winfsp', 'winfuse', 'prepareprof') { @('-mode', $mode) } else { @('-mode', 'bench', '-candidate', $mode) }
           $runArgs += @('-host-vhdx', "${drive}:\wwv-host.vhdx", '-dir', "${drive}:\wwv", '-layer', (Join-Path $env:RUNNER_TEMP 'nanoserver-base.tar.gz'),
             '-out', (Join-Path $env:RUNNER_TEMP 'results.json'))
           if ('${{ inputs.bench-containers }}' -eq 'true') { $runArgs += @('-containers') }
