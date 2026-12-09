@@ -153,6 +153,13 @@ func Apply(ctx context.Context, root string, r io.Reader, opts ...ApplyOpt) (int
 	if options.applyFunc == nil {
 		options.applyFunc = applyNaive
 	}
+	if options.CloneFrom != nil {
+		// archive/tar reads headers block by block without reading ahead, so
+		// the bytes consumed when Next returns are the entry's data offset.
+		counter := &countingReader{r: r}
+		r = counter
+		options.dataOffset = func() int64 { return counter.n }
+	}
 
 	return options.applyFunc(ctx, root, r, options)
 }
@@ -315,7 +322,11 @@ func applyNaive(ctx context.Context, root string, r io.Reader, options ApplyOpti
 		srcData := io.Reader(tr)
 		srcHdr := hdr
 
-		if err := createTarFile(ctx, path, root, srcHdr, srcData, options.NoSameOwner); err != nil {
+		var clone *cloneSource
+		if options.dataOffset != nil {
+			clone = &cloneSource{file: options.CloneFrom, offset: options.dataOffset(), stats: options.CloneStats}
+		}
+		if err := createTarFile(ctx, path, root, srcHdr, srcData, options.NoSameOwner, clone); err != nil {
 			return 0, err
 		}
 
@@ -340,7 +351,7 @@ func applyNaive(ctx context.Context, root string, r io.Reader, options ApplyOpti
 	return size, nil
 }
 
-func createTarFile(ctx context.Context, path, extractDir string, hdr *tar.Header, reader io.Reader, noSameOwner bool) error {
+func createTarFile(ctx context.Context, path, extractDir string, hdr *tar.Header, reader io.Reader, noSameOwner bool, clone *cloneSource) error {
 	// hdr.Mode is in linux format, which we can use for syscalls,
 	// but for os.Foo() calls we need the mode converted to os.FileMode,
 	// so use hdrInfo.Mode() (they differ for e.g. setuid bits)
@@ -363,7 +374,7 @@ func createTarFile(ctx context.Context, path, extractDir string, hdr *tar.Header
 			return err
 		}
 
-		_, err = copyBuffered(ctx, file, reader)
+		_, err = copyOrClone(ctx, file, reader, hdr.Size, clone)
 		if err1 := file.Close(); err == nil {
 			err = err1
 		}

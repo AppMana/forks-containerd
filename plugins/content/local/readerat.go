@@ -67,6 +67,11 @@ func (ra sizeReaderAt) Close() error {
 	return ra.fp.Close()
 }
 
+// File returns the blob's open file, which appliers clone layer data from.
+func (ra sizeReaderAt) File() *os.File {
+	return ra.fp
+}
+
 func (ra sizeReaderAt) Reader() io.Reader {
 	return io.LimitReader(ra.fp, ra.size)
 }

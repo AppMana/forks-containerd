@@ -22,11 +22,14 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff"
+	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	digest "github.com/opencontainers/go-digest"
@@ -127,7 +130,18 @@ func (s *fsApplier) Apply(ctx context.Context, desc ocispec.Descriptor, mounts [
 		}
 	}
 
-	if err := apply(ctx, mounts, rc, config.SyncFs); err != nil {
+	// An uncompressed layer from a store that holds it as a file can be
+	// cloned from: block-aligned file data then shares the blob's extents.
+	var archiveOpts []archive.ApplyOpt
+	// Two processors are the root and the pass-through for an uncompressed
+	// tar, so the applied stream's offsets are the blob's.
+	if f, ok := ra.(interface{ File() *os.File }); ok && len(processors) == 2 {
+		if compressed, err := images.DiffCompression(ctx, desc.MediaType); err == nil && compressed == "" {
+			archiveOpts = append(archiveOpts, archive.WithCloneFrom(f.File(), nil))
+		}
+	}
+
+	if err := apply(ctx, mounts, rc, config.SyncFs, archiveOpts...); err != nil {
 		return emptyDesc, err
 	}
 
