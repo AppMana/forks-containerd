@@ -17,9 +17,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/Microsoft/go-winio/vhd"
+	"github.com/Microsoft/hcsshim"
+	"github.com/Microsoft/hcsshim/computestorage"
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff"
@@ -777,55 +778,25 @@ func (r *lcRun) sandbox(key string) (string, error) {
 	return filepath.Join(ms[0].Source, "sandbox.vhdx"), nil
 }
 
-// volumeOf finds the volume of the attached VHDX at path.
+// volumeOf finds the volume of the attached VHDX at path: through
+// HcsGetLayerVhdMountPath on a handle to it, or else the mount path of the
+// activated layer directory holding it.
 func volumeOf(path string) (string, error) {
 	h, err := vhd.OpenVirtualDiskWithParameters(path, vhd.VirtualDiskAccessNone, vhd.OpenVirtualDiskFlagNone, &vhd.OpenVirtualDiskParameters{Version: 2})
 	if err != nil {
 		return "", err
 	}
-	disk, err := vhd.GetVirtualDiskPhysicalPath(h)
+	v, verr := computestorage.GetLayerVhdMountPath(context.Background(), windows.Handle(h))
 	syscall.CloseHandle(h)
-	if err != nil {
-		return "", err
-	}
-	// The physical path may be \\.\VhdHardDisk{...}, so the disk is
-	// matched by its device number.
-	num, err := deviceNumber(disk)
-	if err != nil {
-		return "", err
-	}
-	want := fmt.Sprintf(`\\.\PhysicalDrive%d`, num)
-	buf := make([]uint16, windows.MAX_PATH)
-	fh, err := windows.FindFirstVolume(&buf[0], uint32(len(buf)))
-	if err != nil {
-		return "", err
-	}
-	defer windows.FindVolumeClose(fh)
-	for {
-		v := windows.UTF16ToString(buf)
-		if d, err := volumeDisk(v); err == nil && strings.EqualFold(d, want) {
-			return v, nil
+	if verr != nil {
+		dir := filepath.Dir(path)
+		lv, lerr := hcsshim.GetLayerMountPath(hcsshim.DriverInfo{HomeDir: filepath.Dir(dir)}, filepath.Base(dir))
+		if lerr != nil || lv == "" {
+			return "", fmt.Errorf("HcsGetLayerVhdMountPath: %v; GetLayerMountPath: %v", verr, lerr)
 		}
-		if err := windows.FindNextVolume(fh, &buf[0], uint32(len(buf))); err != nil {
-			return "", fmt.Errorf("no volume on %s (%s): %w", disk, path, err)
-		}
+		v = lv
 	}
-}
-
-// deviceNumber returns STORAGE_DEVICE_NUMBER.DeviceNumber of a disk.
-func deviceNumber(disk string) (uint32, error) {
-	h, err := windows.CreateFile(windows.StringToUTF16Ptr(disk), 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", disk, err)
-	}
-	defer windows.CloseHandle(h)
-	var sdn struct{ DeviceType, DeviceNumber, PartitionNumber uint32 }
-	var n uint32
-	const ioctlStorageGetDeviceNumber = 0x002d1080
-	if err := windows.DeviceIoControl(h, ioctlStorageGetDeviceNumber, nil, 0, (*byte)(unsafe.Pointer(&sdn)), uint32(unsafe.Sizeof(sdn)), &n, nil); err != nil {
-		return 0, fmt.Errorf("IOCTL_STORAGE_GET_DEVICE_NUMBER %s: %w", disk, err)
-	}
-	return sdn.DeviceNumber, nil
+	return strings.TrimSuffix(v, `\`) + `\`, nil
 }
 
 func guestFree(volume string) uint64 {
