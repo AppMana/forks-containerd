@@ -356,10 +356,14 @@ jobs:
             "  signer: $($sig.SignerCertificate.Subject)"
             "  issuer: $($sig.SignerCertificate.Issuer)"
             $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1
-            if ($signtool) { & $signtool.FullName verify /kp /v $f.FullName 2>&1 | Select-String -Pattern 'Issued to|Successfully|Error|Number of|Signing Certificate Chain' }
+            if ($signtool) { & $signtool.FullName verify /kp /all /v $f.FullName 2>&1 | Select-String -Pattern 'Issued to|Successfully|Error|Number of|Signing Certificate Chain|Signature Index|Hash of file' }
           }
           Get-ItemProperty HKLM:\SOFTWARE\WOW6432Node\WinFsp\Fsext | Format-List
           sc.exe qc WinFuse
+          # winfuse-x64.sys imports from winfsp-x64.sys, which the loader
+          # finds only once WinFsp is loaded.
+          sc.exe start WinFuse
+          sc.exe start WinFsp
           sc.exe start WinFuse
           sc.exe query WinFuse
           sc.exe query WinFsp
@@ -383,7 +387,7 @@ jobs:
           $bat = Join-Path $out 'build.cmd'
           Set-Content $bat @"
           call "$vs\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /EHsc /O2 /MT /std:c++17 /I"$fuse\include\fuse3" /I"$src" "$src\memfs-fuse3.cpp" /Fo"$out\\" /Fe"$out\memfs-fuse3.exe" /link "$fuse\lib\fuse3-x64.lib"
+          cl /nologo /EHsc /O2 /MT /std:c++17 /DFUSE_USE_VERSION=32 /DWIN32 /DNDEBUG /D_CONSOLE /I"$fuse\include\fuse3" /I"$src" "$src\memfs-fuse3.cpp" /Fo"$out\\" /Fe"$out\memfs-fuse3.exe" /link "$fuse\lib\fuse3-x64.lib"
           "@
           cmd /c $bat
           if ($LASTEXITCODE -ne 0) { throw "cl exit $LASTEXITCODE" }
