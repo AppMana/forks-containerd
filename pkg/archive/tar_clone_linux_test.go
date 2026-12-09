@@ -204,3 +204,12 @@ func TestApplyCopiesWhenCloneFails(t *testing.T) {
 		t.Fatalf("stats %+v: want no clones and a fallback", stats)
 	}
 }
+
+func TestCloneRequiresContiguousFileData(t *testing.T) {
+	for _, key := range []string{"GNU.sparse.map", "GNU.sparse.major", "GNU.sparse.size"} {
+		hdr := tar.Header{Typeflag: tar.TypeReg, PAXRecords: map[string]string{key: "1"}}
+		if contiguousFileData(&hdr) {
+			t.Fatalf("sparse entry with %s eligible for cloning", key)
+		}
+	}
+}

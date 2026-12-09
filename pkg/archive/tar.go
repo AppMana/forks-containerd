@@ -323,7 +323,7 @@ func applyNaive(ctx context.Context, root string, r io.Reader, options ApplyOpti
 		srcHdr := hdr
 
 		var clone *cloneSource
-		if options.dataOffset != nil {
+		if options.dataOffset != nil && contiguousFileData(hdr) {
 			clone = &cloneSource{file: options.CloneFrom, offset: options.dataOffset(), stats: options.CloneStats}
 		}
 		if err := createTarFile(ctx, path, root, srcHdr, srcData, options.NoSameOwner, clone); err != nil {
@@ -349,6 +349,20 @@ func applyNaive(ctx context.Context, root string, r io.Reader, options ApplyOpti
 	}
 
 	return size, nil
+}
+
+// Sparse tar entries expand holes while reading. Their logical contents
+// cannot be cloned from a contiguous range of the stored layer.
+func contiguousFileData(hdr *tar.Header) bool {
+	if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		return false
+	}
+	for key := range hdr.PAXRecords {
+		if strings.HasPrefix(key, "GNU.sparse.") {
+			return false
+		}
+	}
+	return true
 }
 
 func createTarFile(ctx context.Context, path, extractDir string, hdr *tar.Header, reader io.Reader, noSameOwner bool, clone *cloneSource) error {
