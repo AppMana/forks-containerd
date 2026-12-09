@@ -38,6 +38,8 @@ import (
 	specs "github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/stretchr/testify/assert"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/containerd/containerd/v2/core/remotes"
 	"github.com/containerd/containerd/v2/core/remotes/docker/auth"
@@ -1800,4 +1802,34 @@ func TestResolveForbiddenGETFallbackNetworkError(t *testing.T) {
 	if !strings.Contains(err.Error(), "403") {
 		t.Errorf("expected 403 in error, got: %s", err.Error())
 	}
+}
+
+func TestRegistryTraceCountsPartialRead(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "abcdefgh")
+	}))
+	defer server.Close()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	ctx, span := provider.Tracer("test").Start(context.Background(), "registry")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (registryReadTransport{http.DefaultTransport}).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.ReadFull(resp.Body, make([]byte, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	span.End()
+	for _, attr := range recorder.Ended()[0].Attributes() {
+		if attr.Key == "registry.response.bytes_read" && attr.Value.AsInt64() == 3 {
+			return
+		}
+	}
+	t.Fatal("partial response did not report three consumed bytes")
 }
