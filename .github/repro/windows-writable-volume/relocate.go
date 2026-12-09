@@ -4,16 +4,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
 	"github.com/Microsoft/go-winio/vhd"
+	"github.com/Microsoft/hcsshim/computestorage"
 	"github.com/opencontainers/image-spec/identity"
 	"golang.org/x/sys/windows"
 )
@@ -91,6 +94,30 @@ func parentLocation(child string) (bool, []string, error) {
 		start = end + 1
 	}
 	return resolved, paths, nil
+}
+
+// attachReadOnly opens and attaches a read-only VHDX, as a parent of a
+// chain is opened, and with findVolume finds its volume.
+func attachReadOnly(path string, findVolume bool) (*attachedDisk, error) {
+	h, err := vhd.OpenVirtualDiskWithParameters(path, vhd.VirtualDiskAccessNone, vhd.OpenVirtualDiskFlagNone,
+		&vhd.OpenVirtualDiskParameters{Version: 2, Version2: vhd.OpenVersion2{ReadOnly: true}})
+	if err != nil {
+		return nil, err
+	}
+	if err := vhd.AttachVirtualDisk(h, vhd.AttachVirtualDiskFlagReadOnly|vhd.AttachVirtualDiskFlagNoDriveLetter, &vhd.AttachVirtualDiskParameters{Version: 2}); err != nil {
+		syscall.CloseHandle(h)
+		return nil, err
+	}
+	a := &attachedDisk{path: path, handle: h}
+	if findVolume {
+		v, err := computestorage.GetLayerVhdMountPath(context.Background(), windows.Handle(h))
+		if err != nil {
+			a.detach()
+			return nil, err
+		}
+		a.volume = strings.TrimSuffix(v, `\`) + `\`
+	}
+	return a, nil
 }
 
 // sameStream compares the file at path with n bytes of r.
@@ -240,8 +267,12 @@ func (r *lcRun) relocate() error {
 		resolved, paths, err := parentLocation(copies[i])
 		rec.set(fmt.Sprintf("q2.layer_%02d.parent_before", i), map[string]any{"resolved": resolved, "paths": paths, "error": fmt.Sprint(err)})
 	}
-	_, err = attachDisk(copies[len(copies)-1], vhd.AttachVirtualDiskFlagReadOnly, false)
-	rec.set("q2.attach_top_before_rebind", fmt.Sprint(err))
+	if a, err := attachReadOnly(copies[len(copies)-1], false); err == nil {
+		rec.set("q2.attach_top_before_rebind", "attached")
+		a.detach()
+	} else {
+		rec.set("q2.attach_top_before_rebind", err.Error())
+	}
 
 	relink := func(withDepth bool) error {
 		for i := 1; i < len(copies); i++ {
@@ -269,7 +300,7 @@ func (r *lcRun) relocate() error {
 	}
 
 	// The top layer read-only, as a view would attach it.
-	a, err := attachDisk(copies[len(copies)-1], vhd.AttachVirtualDiskFlagReadOnly, true)
+	a, err := attachReadOnly(copies[len(copies)-1], true)
 	rec.err("q2.attach_top_read_only", err)
 	if err == nil {
 		r.checkImage("q2.top_read_only", a.volume)

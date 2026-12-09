@@ -359,6 +359,56 @@ func tarStats(r io.Reader) (int64, error) {
 	return n, err
 }
 
+// withoutUtilityVM streams the base layer tar of the gzip blob at path
+// without its UtilityVM entries, and records what it dropped.
+func withoutUtilityVM(path string, rec *recorder) (io.ReadCloser, error) {
+	in, err := openGzip(path)
+	if err != nil {
+		return nil, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer in.Close()
+		pw.CloseWithError(func() error {
+			tr := tar.NewReader(in)
+			tw := tar.NewWriter(pw)
+			dropped := map[string]bool{}
+			var n, bytes int64
+			uvm := func(name string) bool {
+				return strings.HasPrefix(strings.ToLower(strings.ReplaceAll(name, `\`, "/")), "utilityvm/") ||
+					strings.EqualFold(strings.TrimSuffix(name, "/"), "UtilityVM")
+			}
+			for {
+				hdr, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				if uvm(hdr.Name) {
+					dropped[hdr.Name] = true
+					n++
+					bytes += hdr.Size
+					continue
+				}
+				if hdr.Typeflag == tar.TypeLink && uvm(hdr.Linkname) {
+					return fmt.Errorf("%s links to %s, which is dropped with UtilityVM", hdr.Name, hdr.Linkname)
+				}
+				if err := tw.WriteHeader(hdr); err != nil {
+					return err
+				}
+				if _, err := io.Copy(tw, tr); err != nil {
+					return err
+				}
+			}
+			rec.set("image.base_utilityvm_dropped", map[string]any{"entries": n, "file_bytes": bytes})
+			return tw.Close()
+		}())
+	}()
+	return pr, nil
+}
+
 type nopCloser struct{ io.Writer }
 
 func (nopCloser) Close() error { return nil }
@@ -410,20 +460,15 @@ func (r *lcRun) buildImage() error {
 		var src io.ReadCloser
 		var blob io.WriteCloser
 		if i == 0 {
-			// The base layer blob is pushed as Microsoft publishes it.
-			f, err := os.Open(r.c.layer)
-			if err != nil {
+			// The Nano Server base layer without its UtilityVM: the vhdx
+			// layer writer refuses the hard links from UtilityVM\Files to
+			// Files, and it holds no Utility VM scratch anyway.
+			if src, err = withoutUtilityVM(r.c.layer, r.rec); err != nil {
 				return err
 			}
-			if _, err := io.Copy(w, f); err != nil {
-				f.Close()
+			if blob, err = compression.CompressStream(w, compression.Gzip); err != nil {
 				return err
 			}
-			f.Close()
-			if src, err = openGzip(r.c.layer); err != nil {
-				return err
-			}
-			blob = nopCloser{io.Discard}
 		} else {
 			prev := ""
 			if i > 1 {
@@ -489,7 +534,7 @@ func (r *lcRun) buildImage() error {
 	p := platforms.DefaultSpec()
 	img := ocispec.Image{
 		Platform: ocispec.Platform{OS: p.OS, Architecture: p.Architecture, OSVersion: p.OSVersion},
-		Config:   ocispec.ImageConfig{User: "ContainerAdministrator"},
+		Config:   ocispec.ImageConfig{User: "ContainerAdministrator", Cmd: []string{lcHelper, "helper", "sleep"}},
 		RootFS:   ocispec.RootFS{Type: "layers", DiffIDs: diffIDs},
 	}
 	cfg, err := json.Marshal(img)
