@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/Microsoft/go-winio/vhd"
 	containerd "github.com/containerd/containerd/v2/client"
@@ -787,6 +788,13 @@ func volumeOf(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The physical path may be \\.\VhdHardDisk{...}, so the disk is
+	// matched by its device number.
+	num, err := deviceNumber(disk)
+	if err != nil {
+		return "", err
+	}
+	want := fmt.Sprintf(`\\.\PhysicalDrive%d`, num)
 	buf := make([]uint16, windows.MAX_PATH)
 	fh, err := windows.FindFirstVolume(&buf[0], uint32(len(buf)))
 	if err != nil {
@@ -795,13 +803,29 @@ func volumeOf(path string) (string, error) {
 	defer windows.FindVolumeClose(fh)
 	for {
 		v := windows.UTF16ToString(buf)
-		if d, err := volumeDisk(v); err == nil && strings.EqualFold(d, disk) {
+		if d, err := volumeDisk(v); err == nil && strings.EqualFold(d, want) {
 			return v, nil
 		}
 		if err := windows.FindNextVolume(fh, &buf[0], uint32(len(buf))); err != nil {
 			return "", fmt.Errorf("no volume on %s (%s): %w", disk, path, err)
 		}
 	}
+}
+
+// deviceNumber returns STORAGE_DEVICE_NUMBER.DeviceNumber of a disk.
+func deviceNumber(disk string) (uint32, error) {
+	h, err := windows.CreateFile(windows.StringToUTF16Ptr(disk), 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open %s: %w", disk, err)
+	}
+	defer windows.CloseHandle(h)
+	var sdn struct{ DeviceType, DeviceNumber, PartitionNumber uint32 }
+	var n uint32
+	const ioctlStorageGetDeviceNumber = 0x002d1080
+	if err := windows.DeviceIoControl(h, ioctlStorageGetDeviceNumber, nil, 0, (*byte)(unsafe.Pointer(&sdn)), uint32(unsafe.Sizeof(sdn)), &n, nil); err != nil {
+		return 0, fmt.Errorf("IOCTL_STORAGE_GET_DEVICE_NUMBER %s: %w", disk, err)
+	}
+	return sdn.DeviceNumber, nil
 }
 
 func guestFree(volume string) uint64 {
