@@ -952,14 +952,23 @@ func (r *lcRun) containerSteps() error {
 	return err
 }
 
-// retrim asks the storage stack to trim the free space of volume.
-func retrim(volume string) (string, error) {
-	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
-$v = Get-Volume | Where-Object { $_.Path -eq '%s' }
-if (-not $v) { throw 'volume %s not found' }
-$v | Optimize-Volume -ReTrim -Verbose 4>&1 | ForEach-Object { "$_" }`, volume, volume)
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
-	return string(out), err
+// retrim asks the storage stack to trim the free space of volume, with
+// defrag /L: storage management (Get-Volume, Optimize-Volume) does not list
+// the volumes HCS attaches for containers. defrag gets the volume GUID path,
+// and if it refuses that, a temporary mount point of the volume in dir.
+func retrim(volume, dir string) (string, error) {
+	out, err := exec.Command("defrag.exe", volume, "/L", "/U", "/V").CombinedOutput()
+	if err == nil {
+		return "defrag " + volume + ":\n" + string(out), nil
+	}
+	text := fmt.Sprintf("defrag %s: %v\n%s\n", volume, err, out)
+	mnt := filepath.Join(dir, "retrim-mnt")
+	if merr := setMountPoint(mnt, volume); merr != nil {
+		return text, fmt.Errorf("mount %s at %s: %w", volume, mnt, merr)
+	}
+	defer deleteMountPoint(mnt)
+	out, err = exec.Command("defrag.exe", mnt, "/L", "/U", "/V").CombinedOutput()
+	return text + "defrag " + mnt + ":\n" + string(out), err
 }
 
 // longLivedVolume is g: a container rootfs that writes and deletes 1 GiB,
@@ -985,7 +994,7 @@ func (r *lcRun) longLivedVolume() error {
 		var out string
 		rerr := r.s.measured("g.retrim", t.flushG, t.sb, func() error {
 			var err error
-			out, err = retrim(t.vol)
+			out, err = retrim(t.vol, r.work)
 			return err
 		})
 		r.rec.set("g.retrim.output", strings.TrimSpace(out))
