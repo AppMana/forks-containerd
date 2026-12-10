@@ -45,7 +45,7 @@ func init() {
 		Name:        "import-layer",
 		Usage:       "Prepare a leased snapshot from a verified local uncompressed OCI layer",
 		ArgsUsage:   "[flags] <expected-diff-id> <tar-file>",
-		Description: "Runs on the containerd host and uses the selected snapshotter's host mounts. The parent is the chain ID of the previous layers in the authenticated image config. The private staging clone must be on the same reflink-capable filesystem as the tar.",
+		Description: "Runs on the containerd host and uses the selected snapshotter's host mounts. Use - for an already open regular file on standard input. The parent is the chain ID of the previous layers in the authenticated image config. The private staging clone must be on the same reflink-capable filesystem as the tar.",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "parent", Usage: "Parent chain ID, omit for the first layer"},
 			&cli.StringFlag{Name: "clone-dir", Usage: "Trusted directory for a private copy-on-write staging clone", Value: os.TempDir()},
@@ -162,11 +162,15 @@ func prepareLocalLayer(ctx context.Context, sn snapshots.Snapshotter, key, paren
 }
 
 func verifiedLayerClone(path, dir string, expected digest.Digest) (*os.File, error) {
-	source, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
+	source := os.Stdin
+	if path != "-" {
+		var err error
+		source, err = os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer source.Close()
 	}
-	defer source.Close()
 	info, err := source.Stat()
 	if err != nil {
 		return nil, err
