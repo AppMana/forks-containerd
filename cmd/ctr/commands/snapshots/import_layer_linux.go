@@ -51,7 +51,7 @@ func init() {
 		ArgsUsage:   "[flags] <expected-diff-id> <tar-file>",
 		Description: "Runs on the containerd host and uses the selected snapshotter's host mounts. Use - for an already open regular file on standard input. The parent is the chain ID of the previous layers in the authenticated image config. The private staging clone must be on the same reflink-capable filesystem as the tar.",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: "btrfs-active-dir", Usage: "Use a trusted bind mount of the Btrfs snapshotter active directory instead of the host block device"},
+			&cli.StringFlag{Name: "btrfs-active-dir", EnvVars: []string{"CONTAINERD_BTRFS_ACTIVE_DIR"}, Usage: "Use a trusted bind mount of the Btrfs snapshotter active directory instead of the host block device"},
 			&cli.StringFlag{Name: "parent", Usage: "Parent chain ID, omit for the first layer"},
 			&cli.StringFlag{Name: "clone-dir", Usage: "Trusted directory for a private copy-on-write staging clone", Value: os.TempDir()},
 			&cli.DurationFlag{Name: "lease-duration", Usage: "Keep the prepared snapshot available for this long", Value: time.Hour},
