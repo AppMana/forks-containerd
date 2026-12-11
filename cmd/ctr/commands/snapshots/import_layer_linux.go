@@ -22,6 +22,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -35,6 +38,7 @@ import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff/apply"
 	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/defaults"
 	"github.com/containerd/containerd/v2/plugins/content/local"
@@ -47,6 +51,7 @@ func init() {
 		ArgsUsage:   "[flags] <expected-diff-id> <tar-file>",
 		Description: "Runs on the containerd host and uses the selected snapshotter's host mounts. Use - for an already open regular file on standard input. The parent is the chain ID of the previous layers in the authenticated image config. The private staging clone must be on the same reflink-capable filesystem as the tar.",
 		Flags: []cli.Flag{
+			&cli.StringFlag{Name: "btrfs-active-dir", Usage: "Use a trusted bind mount of the Btrfs snapshotter active directory instead of the host block device"},
 			&cli.StringFlag{Name: "parent", Usage: "Parent chain ID, omit for the first layer"},
 			&cli.StringFlag{Name: "clone-dir", Usage: "Trusted directory for a private copy-on-write staging clone", Value: os.TempDir()},
 			&cli.DurationFlag{Name: "lease-duration", Usage: "Keep the prepared snapshot available for this long", Value: time.Hour},
@@ -76,6 +81,10 @@ func importLocalLayer(c *cli.Context) error {
 	if name == "" {
 		name = defaults.DefaultSnapshotter
 	}
+	activeDir := c.String("btrfs-active-dir")
+	if activeDir != "" && (name != "btrfs" || !filepath.IsAbs(activeDir)) {
+		return errors.New("btrfs-active-dir requires an absolute path and the btrfs snapshotter")
+	}
 	client, ctx, cancel, err := commands.NewClient(c)
 	if err != nil {
 		return err
@@ -95,7 +104,7 @@ func importLocalLayer(c *cli.Context) error {
 	lease, _ := leases.FromContext(ctx)
 	sn := client.SnapshotService(name)
 	if _, err = sn.Stat(ctx, chain.String()); errdefs.IsNotFound(err) {
-		if err = prepareLocalLayer(ctx, sn, "local-layer-"+lease, parent, chain, expected, c.Args().Get(1), c.String("clone-dir")); err != nil {
+		if err = prepareLocalLayer(ctx, sn, "local-layer-"+lease, parent, chain, expected, c.Args().Get(1), c.String("clone-dir"), activeDir); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -123,7 +132,7 @@ func (p localLayerProvider) ReaderAt(context.Context, ocispec.Descriptor) (conte
 	return local.OpenReader(string(p))
 }
 
-func prepareLocalLayer(ctx context.Context, sn snapshots.Snapshotter, key, parent string, chain, expected digest.Digest, source, cloneDir string) error {
+func prepareLocalLayer(ctx context.Context, sn snapshots.Snapshotter, key, parent string, chain, expected digest.Digest, source, cloneDir, activeDir string) error {
 	clone, err := verifiedLayerClone(source, cloneDir, expected)
 	if err != nil {
 		return err
@@ -146,6 +155,12 @@ func prepareLocalLayer(ctx context.Context, sn snapshots.Snapshotter, key, paren
 		return err
 	}
 	defer sn.Remove(context.WithoutCancel(ctx), key)
+	if activeDir != "" {
+		mounts, err = localBtrfsMount(mounts, activeDir)
+		if err != nil {
+			return err
+		}
+	}
 	desc := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: expected, Size: info.Size()}
 	provider := localLayerProvider(fmt.Sprintf("/proc/self/fd/%d", clone.Fd()))
 	applied, err := apply.NewFileSystemApplier(provider).Apply(ctx, desc, mounts)
@@ -218,4 +233,52 @@ func verifiedLayerClone(path, dir string, expected digest.Digest) (*os.File, err
 	}
 	verified = true
 	return clone, nil
+}
+
+// localBtrfsMount locates the exact subvolume prepared by this lease using the
+// kernel's filesystem source and subvolume ID. Only the trusted active directory
+// has to be visible to the importer.
+func localBtrfsMount(mounts []mount.Mount, activeDir string) ([]mount.Mount, error) {
+	if len(mounts) != 1 || mounts[0].Type != "btrfs" || len(mounts[0].Options) != 1 {
+		return nil, errors.New("expected a single writable Btrfs subvolume mount")
+	}
+	option, ok := strings.CutPrefix(mounts[0].Options[0], "subvolid=")
+	id, err := strconv.ParseUint(option, 10, 64)
+	if !ok || err != nil || id == 0 {
+		return nil, errors.New("invalid Btrfs subvolume ID")
+	}
+	info, err := mount.Lookup(activeDir)
+	if err != nil {
+		return nil, err
+	}
+	if info.FSType != "btrfs" || info.Source != mounts[0].Source {
+		return nil, fmt.Errorf("active directory is outside the prepared Btrfs filesystem %q", mounts[0].Source)
+	}
+	entries, err := os.ReadDir(activeDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if _, err := strconv.ParseUint(entry.Name(), 10, 64); err != nil {
+			continue
+		}
+		path := filepath.Join(activeDir, entry.Name())
+		var stat unix.Statx_t
+		if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_SUBVOL|unix.STATX_INO, &stat); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return nil, err
+		}
+		if stat.Mask&unix.STATX_SUBVOL == 0 {
+			return nil, errors.New("kernel does not report Btrfs subvolume IDs")
+		}
+		if stat.Subvol == id && stat.Ino == 256 {
+			return []mount.Mount{{Type: "bind", Source: path, Options: []string{"bind", "rw"}}}, nil
+		}
+	}
+	return nil, fmt.Errorf("prepared Btrfs subvolume %d is absent from %q", id, activeDir)
 }

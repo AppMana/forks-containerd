@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/containerd/containerd/v2/core/mount"
 	digest "github.com/opencontainers/go-digest"
 	"golang.org/x/sys/unix"
 )
@@ -74,6 +75,20 @@ func TestVerifiedLayerRejectsSpecialFile(t *testing.T) {
 	for _, path := range []string{fifo, link} {
 		if _, err := verifiedLayerClone(path, dir, digest.FromBytes(nil)); err == nil {
 			t.Errorf("accepted %s", path)
+		}
+	}
+}
+
+func TestLocalBtrfsMountRequiresWritableSubvolume(t *testing.T) {
+	for _, m := range [][]mount.Mount{
+		nil,
+		{{Type: "bind", Source: "/"}},
+		{{Type: "btrfs", Options: []string{"subvolid=8", "ro"}}},
+		{{Type: "btrfs", Options: []string{"subvolid=0"}}},
+		{{Type: "btrfs", Options: []string{"subvolid=/bad"}}},
+	} {
+		if _, err := localBtrfsMount(m, t.TempDir()); err == nil {
+			t.Errorf("accepted invalid prepare response %+v", m)
 		}
 	}
 }
