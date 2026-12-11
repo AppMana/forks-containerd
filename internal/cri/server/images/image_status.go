@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
 	"github.com/containerd/containerd/v2/internal/cri/util"
 	"github.com/containerd/errdefs"
@@ -44,25 +45,14 @@ func (c *CRIImageService) ImageStatus(ctx context.Context, r *runtime.ImageStatu
 		}
 		return nil, fmt.Errorf("can not resolve %q locally: %w", r.GetImage().GetImage(), err)
 	}
-	if c.config.ImageVolumeSnapshotter != "" {
-		snapshotter := c.config.Snapshotter
-		if rp, ok := c.runtimePlatforms[r.GetImage().GetRuntimeHandler()]; ok && rp.Snapshotter != "" {
-			snapshotter = rp.Snapshotter
-		}
-		snapshotter = c.config.SnapshotterForImage(snapshotter, r.GetImage().GetAnnotations())
-		local, err := c.client.GetImage(ctx, image.ID)
+	// Ordinary containers can unpack locally imported airgap bundles on first use.
+	if snapshotter := c.config.ImageVolumeSnapshotter; snapshotter != "" && r.GetImage().GetAnnotations()[annotations.ImageVolume] == "true" {
+		_, err := c.client.SnapshotService(snapshotter).Stat(ctx, image.ChainID)
 		if errdefs.IsNotFound(err) {
 			return &runtime.ImageStatusResponse{}, nil
 		}
 		if err != nil {
-			return nil, err
-		}
-		ready, err := local.IsUnpacked(ctx, snapshotter)
-		if err != nil {
 			return nil, fmt.Errorf("inspect image %q in snapshotter %q: %w", image.ID, snapshotter, err)
-		}
-		if !ready {
-			return &runtime.ImageStatusResponse{}, nil
 		}
 	}
 

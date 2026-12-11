@@ -25,9 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
-	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
+	"github.com/containerd/errdefs"
 )
 
 func TestImageStatus(t *testing.T) {
@@ -124,43 +125,46 @@ func TestGetUserFromImage(t *testing.T) {
 
 type volumeStoreImageClient struct {
 	imageClient
-	image containerd.Image
+	stores map[string]snapshots.Snapshotter
 }
 
-func (c volumeStoreImageClient) GetImage(context.Context, string) (containerd.Image, error) {
-	return c.image, nil
+func (c volumeStoreImageClient) SnapshotService(store string) snapshots.Snapshotter {
+	return c.stores[store]
 }
 
-type volumeStoreImage struct {
-	containerd.Image
-	present map[string]bool
+type volumeStoreSnapshotter struct {
+	snapshots.Snapshotter
+	chains map[string]bool
 }
 
-func (i volumeStoreImage) IsUnpacked(_ context.Context, store string) (bool, error) {
-	return i.present[store], nil
+func (s volumeStoreSnapshotter) Stat(_ context.Context, chain string) (snapshots.Info, error) {
+	if !s.chains[chain] {
+		return snapshots.Info{}, errdefs.ErrNotFound
+	}
+	return snapshots.Info{Name: chain}, nil
 }
 
 func TestImageStatusRequiresSelectedStore(t *testing.T) {
 	c, service := newTestCRIService()
 	c.config.Snapshotter = "overlayfs"
 	c.config.ImageVolumeSnapshotter = "btrfs"
-	c.runtimePlatforms["alternate"] = ImagePlatform{Snapshotter: "native"}
 	const id = "sha256:d848ce12891bf78792cda4a23c58984033b0c397a55e93a1556202222ecc5ed4"
+	const ref = "registry.example/offline:latest"
+	const chain = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	var err error
-	c.imageStore, err = imagestore.NewFakeStore([]imagestore.Image{{ID: id, References: []string{id}}})
+	c.imageStore, err = imagestore.NewFakeStore([]imagestore.Image{{ID: id, ChainID: chain, References: []string{ref}}})
 	require.NoError(t, err)
-	present := map[string]bool{"overlayfs": true}
-	c.client = volumeStoreImageClient{image: volumeStoreImage{present: present}}
-	for _, tc := range []struct{ purpose, handler, store string }{
-		{"true", "", "btrfs"}, {"", "", "overlayfs"}, {"false", "", "overlayfs"},
-		{"", "alternate", "native"}, {"true", "alternate", "btrfs"},
-	} {
-		for _, ready := range []bool{false, true} {
-			present[tc.store] = ready
-			resp, err := service.ImageStatus(context.Background(), &runtime.ImageStatusRequest{Image: &runtime.ImageSpec{
-				Image: id, Annotations: map[string]string{annotations.ImageVolume: tc.purpose}, RuntimeHandler: tc.handler}})
-			require.NoError(t, err)
-			assert.Equal(t, ready, resp.Image != nil, "purpose=%q handler=%q store=%q", tc.purpose, tc.handler, tc.store)
+	chains := map[string]bool{}
+	c.client = volumeStoreImageClient{stores: map[string]snapshots.Snapshotter{"btrfs": volumeStoreSnapshotter{chains: chains}}}
+	for _, unpacked := range []bool{false, true} {
+		chains[chain] = unpacked
+		for _, purpose := range []string{"", "false", "true"} {
+			for _, image := range []string{ref, id} {
+				resp, err := service.ImageStatus(context.Background(), &runtime.ImageStatusRequest{Image: &runtime.ImageSpec{
+					Image: image, Annotations: map[string]string{annotations.ImageVolume: purpose}}})
+				require.NoError(t, err)
+				assert.Equal(t, purpose != "true" || unpacked, resp.Image != nil, "image=%q purpose=%q", image, purpose)
+			}
 		}
 	}
 }

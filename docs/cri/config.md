@@ -106,7 +106,8 @@ version = 3
   snapshotter = "btrfs"
 ```
 
-A local hit requires the image to be unpacked in the selected store. A
+A marked volume reports a local hit once its chain exists in the volume store.
+Ordinary container images imported from an offline bundle can unpack on first use. A
 sandbox lease records the store for each active volume so cleanup still
 finds it after configuration changes.
 
