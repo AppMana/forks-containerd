@@ -94,6 +94,9 @@ const (
 	// and will be removed in containerd 2.5.
 	RuntimeHandler = "io.containerd.cri.runtime-handler"
 
+	// ImageVolume identifies a kubelet image-volume pull, status query or mount.
+	ImageVolume = "io.kubernetes.cri.image-volume"
+
 	// ImageVolumeName is an image annotation on a writable image volume
 	// mount that names the pod volume. Each named volume gets its own
 	// writable snapshot, shared by the containers of the pod that mount it.

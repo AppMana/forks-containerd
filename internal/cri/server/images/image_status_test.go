@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
 )
 
@@ -117,5 +119,48 @@ func TestGetUserFromImage(t *testing.T) {
 			assert.Equal(t, test.uid, actualUID)
 			assert.Equal(t, test.name, actualName)
 		})
+	}
+}
+
+type volumeStoreImageClient struct {
+	imageClient
+	image containerd.Image
+}
+
+func (c volumeStoreImageClient) GetImage(context.Context, string) (containerd.Image, error) {
+	return c.image, nil
+}
+
+type volumeStoreImage struct {
+	containerd.Image
+	present map[string]bool
+}
+
+func (i volumeStoreImage) IsUnpacked(_ context.Context, store string) (bool, error) {
+	return i.present[store], nil
+}
+
+func TestImageStatusRequiresSelectedStore(t *testing.T) {
+	c, service := newTestCRIService()
+	c.config.Snapshotter = "overlayfs"
+	c.config.ImageVolumeSnapshotter = "btrfs"
+	c.runtimePlatforms["alternate"] = ImagePlatform{Snapshotter: "native"}
+	const id = "sha256:d848ce12891bf78792cda4a23c58984033b0c397a55e93a1556202222ecc5ed4"
+	var err error
+	c.imageStore, err = imagestore.NewFakeStore([]imagestore.Image{{ID: id, References: []string{id}}})
+	require.NoError(t, err)
+	present := map[string]bool{"overlayfs": true}
+	c.client = volumeStoreImageClient{image: volumeStoreImage{present: present}}
+	for _, tc := range []struct{ purpose, handler, store string }{
+		{"true", "", "btrfs"}, {"", "", "overlayfs"}, {"false", "", "overlayfs"},
+		{"", "alternate", "native"}, {"true", "alternate", "btrfs"},
+	} {
+		for _, ready := range []bool{false, true} {
+			present[tc.store] = ready
+			resp, err := service.ImageStatus(context.Background(), &runtime.ImageStatusRequest{Image: &runtime.ImageSpec{
+				Image: id, Annotations: map[string]string{annotations.ImageVolume: tc.purpose}, RuntimeHandler: tc.handler}})
+			require.NoError(t, err)
+			assert.Equal(t, ready, resp.Image != nil, "purpose=%q handler=%q store=%q", tc.purpose, tc.handler, tc.store)
+		}
 	}
 }

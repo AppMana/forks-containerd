@@ -135,6 +135,15 @@ func init() {
 			options.ImageFSPaths[defaultSnapshotter] = snapshotRoot(defaultSnapshotter)
 			log.L.Infof("Get image filesystem path %q for snapshotter %q", options.ImageFSPaths[defaultSnapshotter], defaultSnapshotter)
 
+			if name := config.ImageVolumeSnapshotter; name != "" {
+				s, ok := allSnapshotters[name]
+				if !ok {
+					return nil, fmt.Errorf("failed to find image volume snapshotter %q", name)
+				}
+				options.Snapshotters[name] = s
+				options.ImageFSPaths[name] = snapshotRoot(name)
+			}
+
 			for runtimeName, rp := range config.RuntimePlatforms {
 				snapshotter := rp.Snapshotter
 				if snapshotter == "" {

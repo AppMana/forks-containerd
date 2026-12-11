@@ -35,11 +35,16 @@ const testImageVolumeNameAnnotation = "io.kubernetes.cri.image-volume-name"
 type imageVolumeTestImageService struct {
 	fakeImageService
 	snapshotter string
+	volumeStore string
 	images      map[string]imagestore.Image
 }
 
 func (s *imageVolumeTestImageService) RuntimeSnapshotter(context.Context, criconfig.Runtime) string {
 	return s.snapshotter
+}
+
+func (s *imageVolumeTestImageService) Config() criconfig.ImageConfig {
+	return criconfig.ImageConfig{ImageVolumeSnapshotter: s.volumeStore}
 }
 
 func (s *imageVolumeTestImageService) LocalResolve(refOrID string) (imagestore.Image, error) {

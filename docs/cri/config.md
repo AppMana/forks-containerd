@@ -85,6 +85,31 @@ version = 2
 
 See [here](https://github.com/containerd/containerd/blob/main/docs/snapshotters) for other supported snapshotters.
 
+The AppMana Linux fork can use a dedicated snapshotter for image volumes.
+Pair it with a kubelet that marks volume pulls, status checks and mounts with
+`io.kubernetes.cri.image-volume=true`. An empty setting preserves the runtime
+snapshotter for all images. On a Btrfs worker using the transfer service,
+register both unpack destinations.
+
+```toml
+version = 3
+[plugins.'io.containerd.cri.v1.images']
+  snapshotter = "overlayfs"
+  image_volume_snapshotter = "btrfs"
+
+[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+  platform = "linux/amd64"
+  snapshotter = "overlayfs"
+
+[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+  platform = "linux/amd64"
+  snapshotter = "btrfs"
+```
+
+A local hit requires the image to be unpacked in the selected store. A
+sandbox lease records the store for each active volume so cleanup still
+finds it after configuration changes.
+
 ### Runtime classes
 
 The following example registers custom runtimes into containerd:

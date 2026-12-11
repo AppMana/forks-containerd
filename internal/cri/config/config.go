@@ -285,7 +285,18 @@ type ImagePlatform struct {
 	Snapshotter string `toml:"snapshotter" json:"snapshotter"`
 }
 
+// SnapshotterForImage selects the node-configured volume store for kubelet image volumes.
+func (c ImageConfig) SnapshotterForImage(runtimeSnapshotter string, imageAnnotations map[string]string) string {
+	if c.ImageVolumeSnapshotter != "" && imageAnnotations[annotations.ImageVolume] == "true" {
+		return c.ImageVolumeSnapshotter
+	}
+	return runtimeSnapshotter
+}
+
 type ImageConfig struct {
+	// ImageVolumeSnapshotter optionally separates kubelet image volumes from container root filesystems.
+	ImageVolumeSnapshotter string `toml:"image_volume_snapshotter,omitempty" json:"imageVolumeSnapshotter,omitempty"`
+
 	// Snapshotter is the snapshotter used by containerd.
 	Snapshotter string `toml:"snapshotter" json:"snapshotter"`
 

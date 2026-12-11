@@ -44,8 +44,27 @@ func (c *CRIImageService) ImageStatus(ctx context.Context, r *runtime.ImageStatu
 		}
 		return nil, fmt.Errorf("can not resolve %q locally: %w", r.GetImage().GetImage(), err)
 	}
-	// TODO(random-liu): [P0] Make sure corresponding snapshot exists. What if snapshot
-	// doesn't exist?
+	if c.config.ImageVolumeSnapshotter != "" {
+		snapshotter := c.config.Snapshotter
+		if rp, ok := c.runtimePlatforms[r.GetImage().GetRuntimeHandler()]; ok && rp.Snapshotter != "" {
+			snapshotter = rp.Snapshotter
+		}
+		snapshotter = c.config.SnapshotterForImage(snapshotter, r.GetImage().GetAnnotations())
+		local, err := c.client.GetImage(ctx, image.ID)
+		if errdefs.IsNotFound(err) {
+			return &runtime.ImageStatusResponse{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		ready, err := local.IsUnpacked(ctx, snapshotter)
+		if err != nil {
+			return nil, fmt.Errorf("inspect image %q in snapshotter %q: %w", image.ID, snapshotter, err)
+		}
+		if !ready {
+			return &runtime.ImageStatusResponse{}, nil
+		}
+	}
 
 	runtimeImage := toCRIImage(image)
 	info, err := c.toCRIImageInfo(ctx, &image, r.GetVerbose())
