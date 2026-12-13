@@ -113,7 +113,7 @@ func (c *GRPCCRIImageService) PullImage(ctx context.Context, r *runtime.PullImag
 		return ParseAuth(hostauth, host)
 	}
 
-	ref, err := c.CRIImageService.PullImage(ctx, imageRef, credentials, r.SandboxConfig, r.GetImage().GetRuntimeHandler())
+	ref, err := c.pullImage(ctx, imageRef, credentials, r.SandboxConfig, r.GetImage().GetRuntimeHandler(), r.GetImage().GetAnnotations())
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +121,10 @@ func (c *GRPCCRIImageService) PullImage(ctx context.Context, r *runtime.PullImag
 }
 
 func (c *CRIImageService) PullImage(ctx context.Context, name string, credentials func(string) (string, string, error), sandboxConfig *runtime.PodSandboxConfig, runtimeHandler string) (_ string, err error) {
+	return c.pullImage(ctx, name, credentials, sandboxConfig, runtimeHandler, nil)
+}
+
+func (c *CRIImageService) pullImage(ctx context.Context, name string, credentials func(string) (string, string, error), sandboxConfig *runtime.PodSandboxConfig, runtimeHandler string, imageAnnotations map[string]string) (_ string, err error) {
 	span := tracing.SpanFromContext(ctx)
 	defer func() {
 		// TODO: add domain label for imagePulls metrics, and we may need to provide a mechanism
@@ -170,6 +174,8 @@ func (c *CRIImageService) PullImage(ctx context.Context, name string, credential
 		return "", err
 	}
 
+	snapshotter = c.config.SnapshotterForImage(snapshotter, imageAnnotations)
+
 	span.SetAttributes(
 		tracing.Attribute("image.ref", ref),
 		tracing.Attribute("snapshotter.name", snapshotter),
@@ -191,6 +197,17 @@ func (c *CRIImageService) PullImage(ctx context.Context, name string, credential
 		return "", err
 	}
 
+	// The transfer service can finish fetching without unpacking when its
+	// configured platforms omit the requested snapshotter.
+	if !c.config.UseLocalImagePull && c.config.ImageVolumeSnapshotter != "" && snapshotter == c.config.ImageVolumeSnapshotter {
+		ready, err := image.IsUnpacked(ctx, snapshotter)
+		if err != nil {
+			return "", fmt.Errorf("check pulled image in snapshotter %q: %w", snapshotter, err)
+		}
+		if !ready {
+			return "", fmt.Errorf("image %q was not unpacked in %q: check transfer service unpack_config", ref, snapshotter)
+		}
+	}
 	span.AddEvent("Pull and unpack image complete")
 
 	configDesc, err := image.Config(ctx)

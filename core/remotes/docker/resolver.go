@@ -29,6 +29,10 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"time"
 
 	"github.com/containerd/errdefs"
@@ -674,6 +678,11 @@ func (r *request) do(ctx context.Context) (*http.Response, error) {
 		}
 	}
 
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client.Transport = registryReadTransport{transport}
 	tracing.UpdateHTTPClient(client, tracing.Name("remotes.docker.resolver", "HTTPRequest"))
 
 	resp, err := client.Do(req)
@@ -682,6 +691,37 @@ func (r *request) do(ctx context.Context) (*http.Response, error) {
 	}
 	log.G(ctx).WithFields(responseFields(resp)).Debug("fetch response received")
 	return resp, nil
+}
+
+// registryReadTransport sits inside the HTTP tracing transport so each
+// redirect and range request records the body bytes its consumer read.
+type registryReadTransport struct{ http.RoundTripper }
+
+func (t registryReadTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	span := trace.SpanFromContext(req.Context())
+	if err == nil && span.IsRecording() && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
+		span.SetAttributes(attribute.Int64("registry.response.bytes_read", 0))
+		if resp.Body != nil && resp.Body != http.NoBody {
+			resp.Body = &registryReadBody{ReadCloser: resp.Body, span: span}
+		}
+	}
+	return resp, err
+}
+
+type registryReadBody struct {
+	io.ReadCloser
+	span  trace.Span
+	total atomic.Int64
+}
+
+func (b *registryReadBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	total := b.total.Add(int64(n))
+	if n > 0 {
+		b.span.SetAttributes(attribute.Int64("registry.response.bytes_read", total))
+	}
+	return n, err
 }
 
 type doChecks func(r *request, resp *http.Response) error

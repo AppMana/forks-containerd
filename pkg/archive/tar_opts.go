@@ -20,6 +20,7 @@ import (
 	"archive/tar"
 	"context"
 	"io"
+	"os"
 	"time"
 )
 
@@ -29,8 +30,33 @@ type ApplyOptions struct {
 	ConvertWhiteout ConvertWhiteout // Convert whiteout files
 	Parents         []string        // Parent directories to handle inherited attributes without CoW
 	NoSameOwner     bool            // NoSameOwner will not attempt to preserve the owner specified in the tar archive.
+	CloneFrom       *os.File        // The uncompressed tar being applied, to clone block-aligned file data from
+	CloneStats      *CloneStats     // Counts what CloneFrom cloned and where it fell back to copying
 
 	applyFunc func(context.Context, string, io.Reader, ApplyOptions) (int64, error)
+	// dataOffset reports the offset in CloneFrom of the current entry's data.
+	dataOffset func() int64
+}
+
+// CloneStats counts regular files whose data was cloned from the tar, the
+// bytes cloned, and the clones the filesystem refused.
+type CloneStats struct {
+	Files     int64
+	Bytes     int64
+	Fallbacks int64
+}
+
+// WithCloneFrom applies regular files whose data starts on a 4096-byte
+// boundary in the uncompressed tar f, which is the stream being applied, by
+// cloning their whole blocks from f (FICLONERANGE) and copying the tail. The
+// files share extents with f, so later removing f leaves them intact. Files
+// the filesystem cannot clone are copied.
+func WithCloneFrom(f *os.File, stats *CloneStats) ApplyOpt {
+	return func(options *ApplyOptions) error {
+		options.CloneFrom = f
+		options.CloneStats = stats
+		return nil
+	}
 }
 
 // ApplyOpt allows setting mutable archive apply properties on creation

@@ -48,6 +48,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/testutil"
 	localcontent "github.com/containerd/containerd/v2/plugins/content/local"
 	"github.com/containerd/containerd/v2/plugins/diff/walking"
+	"github.com/containerd/containerd/v2/plugins/snapshots/native"
 	"github.com/containerd/containerd/v2/plugins/snapshots/overlay"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/platforms"
@@ -166,7 +167,10 @@ func newImageVolumeTestEnvOn(t *testing.T, snapshotterParent string, large []byt
 	bdb, err := bolt.Open(filepath.Join(root, "meta.db"), 0644, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { bdb.Close() })
-	db := metadata.NewDB(bdb, cs, map[string]snapshots.Snapshotter{"overlayfs": sn})
+	dedicated, err := native.NewSnapshotter(filepath.Join(root, "volume-store"))
+	require.NoError(t, err)
+	t.Cleanup(func() { dedicated.Close() })
+	db := metadata.NewDB(bdb, cs, map[string]snapshots.Snapshotter{"overlayfs": sn, "native": dedicated})
 	require.NoError(t, db.Init(ctx))
 
 	client, err := containerd.New("", containerd.WithServices(
@@ -397,4 +401,29 @@ func TestCleanupImageMountsRemovesWritableSnapshots(t *testing.T) {
 	}
 	_, err = e.snapshotter.Stat(e.ctx, e.chainID)
 	assert.NoError(t, err, "the image's own snapshot stays")
+}
+
+func TestImageVolumeSeparateStoreCleanup(t *testing.T) {
+	e := newImageVolumeTestEnv(t)
+	service := e.c.ImageService.(*imageVolumeTestImageService)
+	service.volumeStore = "native"
+	rw := imageVolumeMount("/workspace", false, "workspace")
+	rw.Image.Annotations["io.kubernetes.cri.image-volume"] = "true"
+	e.mutate(t, rw)
+	volumeStore := e.db.Snapshotter("native")
+	_, err := volumeStore.Stat(e.ctx, rw.HostPath)
+	require.NoError(t, err)
+	_, err = e.snapshotter.Stat(e.ctx, e.chainID)
+	require.ErrorIs(t, err, errdefs.ErrNotFound)
+	require.NoError(t, os.WriteFile(filepath.Join(rw.HostPath, "data/hello.txt"), []byte("private"), 0644))
+	ro := imageVolumeMount("/baseline", true, "")
+	ro.Image.Annotations = map[string]string{"io.kubernetes.cri.image-volume": "true"}
+	e.mutate(t, ro)
+	require.Equal(t, "image content\n", readImageVolumeFile(t, filepath.Join(ro.HostPath, "data/hello.txt")))
+	service.volumeStore = ""
+	require.NoError(t, e.c.cleanupImageMounts(e.ctx, e.sandboxID))
+	for _, key := range []string{rw.HostPath, ro.HostPath} {
+		_, err = volumeStore.Stat(e.ctx, key)
+		require.ErrorIs(t, err, errdefs.ErrNotFound)
+	}
 }

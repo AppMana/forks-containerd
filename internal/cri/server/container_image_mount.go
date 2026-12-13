@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/leases"
@@ -125,6 +126,7 @@ func (c *criService) mutateImageMount(
 		return fmt.Errorf("failed to ensure %s is mounted: %w", target, err)
 	}
 	if !mounted {
+		snapshotter = c.ImageService.Config().SnapshotterForImage(snapshotter, imageSpec.GetAnnotations())
 		img, err := c.client.ImageService().Get(ctx, ref)
 		if err != nil {
 			return fmt.Errorf("failed to get image volume ref %q: %w", ref, err)
@@ -232,10 +234,6 @@ func (c *criService) cleanupImageMounts(
 		return nil
 	}
 	snapshotter := c.RuntimeSnapshotter(ctx, ociRuntime)
-	s := c.client.SnapshotService(snapshotter)
-	if s == nil {
-		return nil
-	}
 	targetBase := c.getImageVolumeBaseDir(sandboxID)
 	entries, err := os.ReadDir(targetBase)
 	if err != nil {
@@ -245,8 +243,29 @@ func (c *criService) cleanupImageMounts(
 		return fmt.Errorf("failed to read directory: %w", err)
 	}
 
+	stores := make(map[string]string)
+	if len(entries) > 0 {
+		// Lease resources survive restarts and changes to the configured snapshotter.
+		resources, err := c.client.LeasesService().ListResources(ctx, leases.Lease{ID: sandboxID})
+		if err != nil && !errdefs.IsNotFound(err) {
+			return fmt.Errorf("list sandbox image volume resources: %w", err)
+		}
+		for _, resource := range resources {
+			if name, ok := strings.CutPrefix(resource.Type, "snapshots/"); ok {
+				stores[resource.ID] = name
+			}
+		}
+	}
 	for _, entry := range entries {
 		target := filepath.Join(targetBase, entry.Name())
+		store := stores[target]
+		if store == "" {
+			store = snapshotter
+		}
+		s := c.client.SnapshotService(store)
+		if s == nil {
+			return fmt.Errorf("snapshotter %q unavailable for image volume %q", store, target)
+		}
 
 		err = mount.UnmountAll(target, 0)
 		if err != nil {

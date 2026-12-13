@@ -25,7 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 	runtime "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/containerd/v2/internal/cri/annotations"
 	imagestore "github.com/containerd/containerd/v2/internal/cri/store/image"
+	"github.com/containerd/errdefs"
 )
 
 func TestImageStatus(t *testing.T) {
@@ -117,5 +120,51 @@ func TestGetUserFromImage(t *testing.T) {
 			assert.Equal(t, test.uid, actualUID)
 			assert.Equal(t, test.name, actualName)
 		})
+	}
+}
+
+type volumeStoreImageClient struct {
+	imageClient
+	stores map[string]snapshots.Snapshotter
+}
+
+func (c volumeStoreImageClient) SnapshotService(store string) snapshots.Snapshotter {
+	return c.stores[store]
+}
+
+type volumeStoreSnapshotter struct {
+	snapshots.Snapshotter
+	chains map[string]bool
+}
+
+func (s volumeStoreSnapshotter) Stat(_ context.Context, chain string) (snapshots.Info, error) {
+	if !s.chains[chain] {
+		return snapshots.Info{}, errdefs.ErrNotFound
+	}
+	return snapshots.Info{Name: chain}, nil
+}
+
+func TestImageStatusRequiresSelectedStore(t *testing.T) {
+	c, service := newTestCRIService()
+	c.config.Snapshotter = "overlayfs"
+	c.config.ImageVolumeSnapshotter = "btrfs"
+	const id = "sha256:d848ce12891bf78792cda4a23c58984033b0c397a55e93a1556202222ecc5ed4"
+	const ref = "registry.example/offline:latest"
+	const chain = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	var err error
+	c.imageStore, err = imagestore.NewFakeStore([]imagestore.Image{{ID: id, ChainID: chain, References: []string{ref}}})
+	require.NoError(t, err)
+	chains := map[string]bool{}
+	c.client = volumeStoreImageClient{stores: map[string]snapshots.Snapshotter{"btrfs": volumeStoreSnapshotter{chains: chains}}}
+	for _, unpacked := range []bool{false, true} {
+		chains[chain] = unpacked
+		for _, purpose := range []string{"", "false", "true"} {
+			for _, image := range []string{ref, id} {
+				resp, err := service.ImageStatus(context.Background(), &runtime.ImageStatusRequest{Image: &runtime.ImageSpec{
+					Image: image, Annotations: map[string]string{annotations.ImageVolume: purpose}}})
+				require.NoError(t, err)
+				assert.Equal(t, purpose != "true" || unpacked, resp.Image != nil, "image=%q purpose=%q", image, purpose)
+			}
+		}
 	}
 }

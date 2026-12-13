@@ -22,11 +22,14 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/diff"
+	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	digest "github.com/opencontainers/go-digest"
@@ -127,8 +130,29 @@ func (s *fsApplier) Apply(ctx context.Context, desc ocispec.Descriptor, mounts [
 		}
 	}
 
-	if err := apply(ctx, mounts, rc, config.SyncFs); err != nil {
+	// An uncompressed layer from a store that holds it as a file can be
+	// cloned from: block-aligned file data then shares the blob's extents.
+	var archiveOpts []archive.ApplyOpt
+	var cloned *archive.CloneStats
+	// Two processors are the root and the pass-through for an uncompressed
+	// tar, so the applied stream's offsets are the blob's.
+	if f, ok := ra.(interface{ File() *os.File }); ok && len(processors) == 2 {
+		if compressed, err := images.DiffCompression(ctx, desc.MediaType); err == nil && compressed == "" {
+			cloned = &archive.CloneStats{}
+			archiveOpts = append(archiveOpts, archive.WithCloneFrom(f.File(), cloned))
+		}
+	}
+
+	if err := apply(ctx, mounts, rc, config.SyncFs, archiveOpts...); err != nil {
 		return emptyDesc, err
+	}
+	if cloned != nil {
+		log.G(ctx).WithFields(log.Fields{
+			"d":               desc.Digest,
+			"cloned_files":    cloned.Files,
+			"cloned_bytes":    cloned.Bytes,
+			"clone_fallbacks": cloned.Fallbacks,
+		}).Debug("cloned layer file data from the content store")
 	}
 
 	// Read any trailing data
