@@ -1,14 +1,14 @@
 name: AppMana runtime candidate and release
 on:
   push:
-    branches: [appmana-v2.3.6]
+    branches: [appmana-v2.3.8]
     tags: ['v*-appmana.post.*']
   workflow_dispatch:
 permissions:
   contents: read
 env:
   # The one place the fork release version is set. A tag build must carry this name.
-  VERSION: v2.3.6-appmana.post.6
+  VERSION: v2.3.8-appmana.post.1
 jobs:
   version:
     runs-on: ubuntu-24.04
