@@ -32,7 +32,7 @@ fi
 script_dir="$(cd -- "$(dirname -- "$0")" > /dev/null 2>&1; pwd -P)"
 containerd_dir="$(cd -- "${script_dir}/../.." > /dev/null 2>&1; pwd -P)"
 
-: "${GO_VERSION:=1.26.8}"
+: "${GO_VERSION:=1.26.11}"
 : "${RUNC_FLAVOR:=runc}"
 : "${SELINUX:=Enforcing}"
 : "${INSTALL_PACKAGES:=}"
@@ -55,8 +55,11 @@ dnf -y install \
 	make \
 	strace \
 	which \
-	"kernel-modules-extra-$(uname -r)" \
 	${INSTALL_PACKAGES}
+
+# EL repositories only carry kernels of the latest point release, so pin them
+# to the image's release to match the running kernel.
+dnf -y install --releasever="$(. /etc/os-release && echo "${VERSION_ID}")" "kernel-modules-extra-$(uname -r)"
 modprobe xt_comment
 
 # Install Go
@@ -116,3 +119,9 @@ containerd-shim-runc-fp-v1 -v
 # and establish /etc/containerd/config.toml
 SELINUX="${SELINUX}" script/setup/config-selinux
 script/setup/config-containerd
+
+# systemd-tmpfiles-clean.timer runs 15 minutes after boot and removes empty
+# directories under /tmp with mtimes older than 10 days. Unpacking an image
+# layer under /tmp applies the layer's directory timestamps before finishing
+# extraction.
+systemctl mask --now systemd-tmpfiles-clean.timer
