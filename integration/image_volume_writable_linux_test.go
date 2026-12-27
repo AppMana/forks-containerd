@@ -119,7 +119,7 @@ echo x > /scratch/transient && rm /scratch/transient`)
 
 	entries, err := os.ReadDir(writer.imageVolumeDir())
 	require.NoError(t, err)
-	require.Len(t, entries, 3, "one read-only and two writable image volumes")
+	require.Len(t, entries, 2, "two writable image volumes (read-only volume is node-shared)")
 
 	keys := map[string]string{}
 	for _, e := range entries {
@@ -137,7 +137,7 @@ echo x > /scratch/transient && rm /scratch/transient`)
 		require.NoError(t, err)
 		assert.Equal(t, key, mi.Mountpoint)
 	}
-	require.Len(t, keys, 3)
+	require.Len(t, keys, 2)
 
 	writer.stop(true)
 	writerStopped = true
