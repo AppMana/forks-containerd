@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/leases"
@@ -39,6 +40,104 @@ import (
 
 var dns1123Label = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
+const sharedROImageVolumeLeaseID = "cri-shared-ro-image-volumes"
+
+type sharedROEntry struct {
+	store     string
+	sandboxes map[string]struct{}
+}
+
+// roImageVolumeCache maintains node-level refcounted read-only image volume
+// mounts (eliminating duplicate BoltDB transactions, fdatasyncs, and kernel
+// mounts across pods sharing the same RO image) and caches unpacked chainIDs.
+type roImageVolumeCache struct {
+	mu               sync.Mutex
+	sharedRefs       map[string]*sharedROEntry
+	sandboxShared    map[string]map[string]struct{}
+	unpackedChainIDs map[string]string
+	sharedLeaseReady bool
+}
+
+func (r *roImageVolumeCache) tryAcquireSharedRO(target, sandboxID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.sharedRefs[target]
+	if !ok {
+		return false
+	}
+	e.sandboxes[sandboxID] = struct{}{}
+	if r.sandboxShared == nil {
+		r.sandboxShared = make(map[string]map[string]struct{})
+	}
+	if r.sandboxShared[sandboxID] == nil {
+		r.sandboxShared[sandboxID] = make(map[string]struct{})
+	}
+	r.sandboxShared[sandboxID][target] = struct{}{}
+	return true
+}
+
+func (r *roImageVolumeCache) registerSharedRO(target, store, sandboxID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sharedRefs == nil {
+		r.sharedRefs = make(map[string]*sharedROEntry)
+	}
+	e, ok := r.sharedRefs[target]
+	if !ok {
+		e = &sharedROEntry{store: store, sandboxes: make(map[string]struct{})}
+		r.sharedRefs[target] = e
+	}
+	e.sandboxes[sandboxID] = struct{}{}
+	if r.sandboxShared == nil {
+		r.sandboxShared = make(map[string]map[string]struct{})
+	}
+	if r.sandboxShared[sandboxID] == nil {
+		r.sandboxShared[sandboxID] = make(map[string]struct{})
+	}
+	r.sandboxShared[sandboxID][target] = struct{}{}
+}
+
+func (r *roImageVolumeCache) releaseSandbox(sandboxID string) []struct{ target, store string } {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	targets := r.sandboxShared[sandboxID]
+	if len(targets) == 0 {
+		return nil
+	}
+	delete(r.sandboxShared, sandboxID)
+	var toTeardown []struct{ target, store string }
+	for target := range targets {
+		e, ok := r.sharedRefs[target]
+		if !ok {
+			continue
+		}
+		delete(e.sandboxes, sandboxID)
+		if len(e.sandboxes) == 0 {
+			delete(r.sharedRefs, target)
+			toTeardown = append(toTeardown, struct{ target, store string }{target: target, store: e.store})
+		}
+	}
+	return toTeardown
+}
+
+func (r *roImageVolumeCache) getChainID(snapshotter, imageID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.unpackedChainIDs == nil {
+		return ""
+	}
+	return r.unpackedChainIDs[snapshotter+"\x00"+imageID]
+}
+
+func (r *roImageVolumeCache) setChainID(snapshotter, imageID, chainID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.unpackedChainIDs == nil {
+		r.unpackedChainIDs = make(map[string]string)
+	}
+	r.unpackedChainIDs[snapshotter+"\x00"+imageID] = chainID
+}
+
 func (c *criService) mutateMounts(
 	ctx context.Context,
 	extraMounts []*runtime.Mount,
@@ -46,13 +145,23 @@ func (c *criService) mutateMounts(
 	sandboxID string,
 	platform imagespec.Platform,
 ) error {
-	if err := c.ensureLeaseExist(ctx, sandboxID); err != nil {
-		return fmt.Errorf("failed to ensure lease %v for sandbox: %w", sandboxID, err)
-	}
-
-	ctx = leases.WithLease(ctx, sandboxID)
+	var leaseEnsured bool
 	for _, m := range extraMounts {
-		err := c.mutateImageMount(ctx, m, snapshotter, sandboxID, platform)
+		if m.GetImage() == nil {
+			continue
+		}
+		sharedRO := m.GetReadonly() && len(m.GetUidMappings()) == 0
+		mCtx := ctx
+		if !sharedRO {
+			if !leaseEnsured {
+				if err := c.ensureLeaseExist(ctx, sandboxID); err != nil {
+					return fmt.Errorf("failed to ensure lease %v for sandbox: %w", sandboxID, err)
+				}
+				leaseEnsured = true
+			}
+			mCtx = leases.WithLease(ctx, sandboxID)
+		}
+		err := c.mutateImageMount(mCtx, m, snapshotter, sandboxID, platform)
 		if err != nil {
 			return fmt.Errorf("%w: %w", crierrors.ErrImageVolumeMountFailed, err)
 		}
@@ -111,45 +220,89 @@ func (c *criService) mutateImageMount(
 
 	// This is a digest of the manifest
 	imageID := containerdImage.Target().Digest.Encoded()
+	snapshotter = c.ImageService.Config().SnapshotterForImage(snapshotter, imageSpec.GetAnnotations())
+	sharedRO := extraMount.GetReadonly() && len(extraMount.GetUidMappings()) == 0
 
 	target := c.getImageVolumeHostPath(sandboxID, imageID)
-	if volumeName != "" {
+	if sharedRO {
+		target = c.getSharedROImageVolumeHostPath(snapshotter, imageID)
+	} else if volumeName != "" {
 		target = c.getWritableImageVolumeHostPath(sandboxID, volumeName)
 	}
 
-	// Already mounted in another container on the same pod
-	//
-	// TODO: Serialize image volume setup per target to avoid races between
-	// checking the mount and mounting it.
+	// Fast path: if another pod on this node already has this read-only image
+	// volume mounted, increment its refcount and skip all BoltDB / snapshot /
+	// kernel mount work.
+	if sharedRO && c.roImageVolumes.tryAcquireSharedRO(target, sandboxID) {
+		if imageSubPath := extraMount.GetImageSubPath(); imageSubPath != "" {
+			mountPoint, err := ensureImageSubPath(target, imageSubPath)
+			if err != nil {
+				return fmt.Errorf("failed to ensure image subpath %q in %q: %w", imageSubPath, target, err)
+			}
+			target = mountPoint
+		}
+		extraMount.HostPath = target
+		extraMount.UidMappings = nil
+		extraMount.GidMappings = nil
+		return nil
+	}
+
+	// Already mounted in another container on the same pod (or left mounted
+	// across a restart for a shared RO volume).
 	mounted, err := ensureImageVolumeMounted(target)
 	if err != nil {
 		return fmt.Errorf("failed to ensure %s is mounted: %w", target, err)
 	}
 	if !mounted {
-		snapshotter = c.ImageService.Config().SnapshotterForImage(snapshotter, imageSpec.GetAnnotations())
-		img, err := c.client.ImageService().Get(ctx, ref)
-		if err != nil {
-			return fmt.Errorf("failed to get image volume ref %q: %w", ref, err)
+		if sharedRO {
+			c.roImageVolumes.mu.Lock()
+			ready := c.roImageVolumes.sharedLeaseReady
+			c.roImageVolumes.mu.Unlock()
+			if !ready {
+				if err := c.ensureLeaseExist(ctx, sharedROImageVolumeLeaseID); err != nil {
+					return fmt.Errorf("failed to ensure shared RO image volume lease: %w", err)
+				}
+				c.roImageVolumes.mu.Lock()
+				c.roImageVolumes.sharedLeaseReady = true
+				c.roImageVolumes.mu.Unlock()
+			}
+			ctx = leases.WithLease(ctx, sharedROImageVolumeLeaseID)
 		}
 
-		i := containerd.NewImageWithPlatform(c.client, img, platforms.Only(platform))
-		if err := i.Unpack(ctx, snapshotter); err != nil {
-			return fmt.Errorf("failed to unpack image volume: %w", err)
-		}
+		s := c.client.SnapshotService(snapshotter)
 
-		diffIDs, err := i.RootFS(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to get diff IDs for image volume %q: %w", ref, err)
+		// Fast path: if this (snapshotter, imageID) was already unpacked and
+		// its top committed snapshot still exists, skip manifest/config/unpack.
+		chainID := c.roImageVolumes.getChainID(snapshotter, imageID)
+		if chainID != "" {
+			if _, err := s.Stat(ctx, chainID); err != nil {
+				chainID = ""
+			}
 		}
-		chainID := identity.ChainID(diffIDs).String()
+		if chainID == "" {
+			img, err := c.client.ImageService().Get(ctx, ref)
+			if err != nil {
+				return fmt.Errorf("failed to get image volume ref %q: %w", ref, err)
+			}
+
+			i := containerd.NewImageWithPlatform(c.client, img, platforms.Only(platform))
+			if err := i.Unpack(ctx, snapshotter); err != nil {
+				return fmt.Errorf("failed to unpack image volume: %w", err)
+			}
+
+			diffIDs, err := i.RootFS(ctx)
+			if err != nil {
+				return fmt.Errorf("failed to get diff IDs for image volume %q: %w", ref, err)
+			}
+			chainID = identity.ChainID(diffIDs).String()
+			c.roImageVolumes.setChainID(snapshotter, imageID, chainID)
+		}
 
 		// Get snapshot options with user namespace idmap labels if needed
 		snapshotOpts, err := c.getImageVolumeSnapshotOpts(ctx, extraMount)
 		if err != nil {
 			return fmt.Errorf("failed to get snapshot options for image volume: %w", err)
 		}
-
-		s := c.client.SnapshotService(snapshotter)
 
 		// Keep the snapshot on failure because the leased mount-manager
 		// activation can back-reference it. Sandbox cleanup and GC
@@ -208,6 +361,9 @@ func (c *criService) mutateImageMount(
 			return fmt.Errorf("failed to mount image volume component %q: %w", target, err)
 		}
 	}
+	if sharedRO {
+		c.roImageVolumes.registerSharedRO(target, snapshotter, sandboxID)
+	}
 
 	if imageSubPath := extraMount.GetImageSubPath(); imageSubPath != "" {
 		mountPoint, err := ensureImageSubPath(target, imageSubPath)
@@ -234,6 +390,22 @@ func (c *criService) cleanupImageMounts(
 	ctx context.Context,
 	sandboxID string,
 ) (retErr error) {
+	// Release any node-shared read-only image volume mounts held by this
+	// sandbox; only unmount/remove when the last referencing sandbox exits.
+	for _, item := range c.roImageVolumes.releaseSandbox(sandboxID) {
+		if err := mount.UnmountAll(item.target, 0); err != nil {
+			return fmt.Errorf("failed to unmount shared read-only image volume %q: %w", item.target, err)
+		}
+		if s := c.client.SnapshotService(item.store); s != nil {
+			if err := s.Remove(ctx, item.target); err != nil && !errdefs.IsNotFound(err) {
+				return fmt.Errorf("failed to remove shared read-only snapshot %q: %w", item.target, err)
+			}
+		}
+		if err := os.Remove(item.target); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove shared read-only mount dir %q: %w", item.target, err)
+		}
+	}
+
 	// Some checks to avoid affecting old pods.
 	ociRuntime, err := c.getPodSandboxRuntime(sandboxID)
 	if err != nil {

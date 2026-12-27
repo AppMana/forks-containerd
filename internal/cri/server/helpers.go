@@ -149,6 +149,12 @@ func (c *criService) getImageVolumeHostPath(podID, imageID string) string {
 	return filepath.Join(c.config.StateDir, imageVolumeDir, podID, imageID)
 }
 
+// getSharedROImageVolumeHostPath returns the node-shared mount directory for
+// read-only image volumes without per-pod userns idmaps.
+func (c *criService) getSharedROImageVolumeHostPath(snapshotter, imageID string) string {
+	return filepath.Join(c.config.StateDir, imageVolumeDir, "shared", snapshotter, imageID)
+}
+
 // getWritableImageVolumeHostPath returns the directory of the writable image
 // volume volumeName, which has its own snapshot unlike the read-only mounts
 // that share the image's directory. Volume names are unique within a pod.

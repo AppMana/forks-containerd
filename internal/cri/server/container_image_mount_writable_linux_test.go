@@ -238,6 +238,7 @@ func newImageVolumeTestEnvOn(t *testing.T, snapshotterParent string, large []byt
 		platform:    platform,
 	}
 	t.Cleanup(func() {
+		_ = c.cleanupImageMounts(ctx, sandboxID)
 		base := c.getImageVolumeBaseDir(sandboxID)
 		entries, _ := os.ReadDir(base)
 		for _, e := range entries {
@@ -285,9 +286,9 @@ func TestImageVolumeWritableMountKeys(t *testing.T) {
 	rwASecond := imageVolumeMount("/a-again", false, "a")
 	e.mutate(t, rwASecond)
 
-	shared := e.c.getImageVolumeHostPath(e.sandboxID, e.imageID)
-	assert.Equal(t, shared, ro.HostPath, "read-only mounts use the shared per-image key")
-	assert.Equal(t, shared, roNamed.HostPath, "read-only mounts use the shared per-image key")
+	shared := e.c.getSharedROImageVolumeHostPath("overlayfs", e.imageID)
+	assert.Equal(t, shared, ro.HostPath, "read-only mounts use the node-shared per-image key")
+	assert.Equal(t, shared, roNamed.HostPath, "read-only mounts use the node-shared per-image key")
 	assert.True(t, ro.Readonly)
 	assert.True(t, roNamed.Readonly)
 
@@ -412,6 +413,30 @@ func TestCleanupImageMountsRemovesWritableSnapshots(t *testing.T) {
 	}
 	_, err = e.snapshotter.Stat(e.ctx, e.chainID)
 	assert.NoError(t, err, "the image's own snapshot stays")
+}
+
+func TestImageVolumeSharedROFastPath(t *testing.T) {
+	e := newImageVolumeTestEnv(t)
+
+	ro1 := imageVolumeMount("/ro", true, "")
+	require.NoError(t, e.c.mutateMounts(e.ctx, []*runtime.Mount{ro1}, "overlayfs", "sandbox-1", platforms.DefaultSpec()))
+
+	ro2 := imageVolumeMount("/ro", true, "")
+	require.NoError(t, e.c.mutateMounts(e.ctx, []*runtime.Mount{ro2}, "overlayfs", "sandbox-2", platforms.DefaultSpec()))
+
+	assert.Equal(t, ro1.HostPath, ro2.HostPath, "separate sandboxes share one node-level RO mount")
+	assert.Equal(t, "image content\n", readImageVolumeFile(t, filepath.Join(ro1.HostPath, "data/hello.txt")))
+
+	// Removing sandbox-1 must keep the shared RO mount alive for sandbox-2.
+	require.NoError(t, e.c.cleanupImageMounts(e.ctx, "sandbox-1"))
+	assert.Equal(t, "image content\n", readImageVolumeFile(t, filepath.Join(ro2.HostPath, "data/hello.txt")))
+
+	// Removing the last referencing sandbox unmounts and removes the shared snapshot.
+	require.NoError(t, e.c.cleanupImageMounts(e.ctx, "sandbox-2"))
+	_, err := e.snapshotter.Stat(e.ctx, ro1.HostPath)
+	assert.True(t, errdefs.IsNotFound(err), "shared RO snapshot should be removed after last sandbox exits")
+	_, err = os.Stat(ro1.HostPath)
+	assert.True(t, os.IsNotExist(err), "shared RO mount dir should be removed after last sandbox exits")
 }
 
 func TestImageVolumeSeparateStoreCleanup(t *testing.T) {

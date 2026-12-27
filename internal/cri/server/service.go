@@ -145,6 +145,9 @@ type criService struct {
 	netPlugin map[string]cni.CNI
 	// sandboxNetworkChecks caches CNI CHECK verdicts per sandbox.
 	sandboxNetworkChecks *networkCheckCache
+	// roImageVolumes tracks node-shared read-only image volume mounts and
+	// caches unpacked (snapshotter, imageID) -> chainID mappings.
+	roImageVolumes roImageVolumeCache
 	// client is an instance of the containerd client
 	client *containerd.Client
 	// streamServer is the streaming server serves container streaming request.
