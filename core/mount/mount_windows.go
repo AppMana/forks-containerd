@@ -25,18 +25,107 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/Microsoft/go-winio/pkg/bindfilter"
+	"github.com/Microsoft/go-winio/pkg/etw"
+	"github.com/Microsoft/go-winio/vhd"
 	"github.com/Microsoft/hcsshim"
+	"github.com/Microsoft/hcsshim/computestorage"
 	"github.com/containerd/log"
 	"golang.org/x/sys/windows"
 )
 
-const sourceStreamName = "containerd.io-source"
+const (
+	sourceStreamName = "containerd.io-source"
+	// typeStreamName records the type of a mount whose type is not
+	// windows-layer.
+	typeStreamName = "containerd.io-type"
+
+	// VHDXMountType is the mount of a layer directory of the vhdx
+	// snapshotter: Source holds a scratch VHDX whose volume holds the whole
+	// image, and the parentLayerPaths option names its parents.
+	VHDXMountType = "vhdx"
+
+	vhdxROMountType = "vhdx-ro"
+)
+
+type roVHDXEntry struct {
+	handle syscall.Handle
+	volume string
+	refs   int
+}
+
+var (
+	roVHDXMu  sync.Mutex
+	roVHDXMap = make(map[string]*roVHDXEntry)
+)
+
+func acquireReadOnlyVHDX(vhdPath string) (string, error) {
+	key := strings.ToLower(filepath.Clean(vhdPath))
+	roVHDXMu.Lock()
+	defer roVHDXMu.Unlock()
+	if e, ok := roVHDXMap[key]; ok {
+		e.refs++
+		return e.volume, nil
+	}
+	h, err := vhd.OpenVirtualDiskWithParameters(
+		vhdPath,
+		vhd.VirtualDiskAccessNone,
+		vhd.OpenVirtualDiskFlagNone,
+		&vhd.OpenVirtualDiskParameters{
+			Version:  2,
+			Version2: vhd.OpenVersion2{ReadOnly: true},
+		},
+	)
+	if err != nil {
+		return "", fmt.Errorf("open read-only vhdx %s: %w", vhdPath, err)
+	}
+	if err := vhd.AttachVirtualDisk(h, vhd.AttachVirtualDiskFlagReadOnly|vhd.AttachVirtualDiskFlagNoDriveLetter, &vhd.AttachVirtualDiskParameters{Version: 2}); err != nil {
+		syscall.CloseHandle(h) //nolint:errcheck
+		return "", fmt.Errorf("attach read-only vhdx %s: %w", vhdPath, err)
+	}
+	volume, err := computestorage.GetLayerVhdMountPath(context.TODO(), windows.Handle(h))
+	if err != nil {
+		vhd.DetachVirtualDisk(h) //nolint:errcheck
+		syscall.CloseHandle(h)   //nolint:errcheck
+		return "", fmt.Errorf("volume path for read-only vhdx %s: %w", vhdPath, err)
+	}
+	roVHDXMap[key] = &roVHDXEntry{handle: h, volume: volume, refs: 1}
+	return volume, nil
+}
+
+func releaseReadOnlyVHDX(vhdPath string) error {
+	key := strings.ToLower(filepath.Clean(vhdPath))
+	roVHDXMu.Lock()
+	e, ok := roVHDXMap[key]
+	if !ok {
+		roVHDXMu.Unlock()
+		return nil
+	}
+	e.refs--
+	if e.refs > 0 {
+		roVHDXMu.Unlock()
+		return nil
+	}
+	delete(roVHDXMap, key)
+	roVHDXMu.Unlock()
+
+	err := vhd.DetachVirtualDisk(e.handle)
+	if cErr := syscall.CloseHandle(e.handle); err == nil {
+		err = cErr
+	}
+	return err
+}
 
 // Mount to the provided target.
 func (m *Mount) mount(target string) (retErr error) {
-	if m.Type != "windows-layer" {
+	switch m.Type {
+	case "windows-layer":
+	case VHDXMountType:
+		return m.mountVHDX(target)
+	default:
 		return fmt.Errorf("invalid windows mount type: '%s'", m.Type)
 	}
 
@@ -104,8 +193,141 @@ func (m *Mount) mount(target string) (retErr error) {
 	if err := os.WriteFile(filepath.Clean(target)+":"+sourceStreamName, []byte(m.Source), 0666); err != nil {
 		return fmt.Errorf("failed to record source for layer %s: %w", m.Source, err)
 	}
+	if err := os.Remove(filepath.Clean(target) + ":" + typeStreamName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to clear the type recorded on %s: %w", target, err)
+	}
 
 	return nil
+}
+
+// mountVHDX binds the volume of the snapshot's scratch VHDX to target. The
+// volume holds the image whole, so it needs no filter over the parents.
+func (m *Mount) mountVHDX(target string) (retErr error) {
+	stop := traceMountSpan("MountVHDX", etw.StringField("source", m.Source), etw.StringField("target", target), etw.BoolField("readonly", m.ReadOnly()))
+	defer func() { stop(retErr) }()
+	if m.ReadOnly() {
+		layerVHDX := filepath.Join(m.Source, "layer.vhdx")
+		if _, err := os.Stat(layerVHDX); err == nil {
+			return m.mountVHDXReadOnly(target, layerVHDX)
+		}
+	}
+	home, layerID := filepath.Split(m.Source)
+	di := hcsshim.DriverInfo{HomeDir: home}
+	if err := hcsshim.ActivateLayer(di, layerID); err != nil {
+		return fmt.Errorf("failed to activate layer %s: %w", m.Source, err)
+	}
+	defer func() {
+		if retErr != nil {
+			if err := hcsshim.DeactivateLayer(di, layerID); err != nil {
+				log.G(context.TODO()).WithError(err).Error("failed to deactivate layer during mount failure cleanup")
+			}
+		}
+	}()
+	volume, err := hcsshim.GetLayerMountPath(di, layerID)
+	if err != nil {
+		return fmt.Errorf("failed to get volume path for layer %s: %w", m.Source, err)
+	}
+	if err := bindfilter.ApplyFileBinding(target, volume, m.ReadOnly()); err != nil {
+		return fmt.Errorf("failed to set volume mount path for layer %s: %w", m.Source, err)
+	}
+	defer func() {
+		if retErr != nil {
+			if err := bindfilter.RemoveFileBinding(target); err != nil {
+				log.G(context.TODO()).WithError(err).Error("failed to remove binding during mount failure cleanup")
+			}
+		}
+	}()
+	if err := os.WriteFile(filepath.Clean(target)+":"+sourceStreamName, []byte(m.Source), 0666); err != nil {
+		return fmt.Errorf("failed to record source for layer %s: %w", m.Source, err)
+	}
+	if err := os.WriteFile(filepath.Clean(target)+":"+typeStreamName, []byte(m.Type), 0666); err != nil {
+		return fmt.Errorf("failed to record type for layer %s: %w", m.Source, err)
+	}
+	return nil
+}
+
+// mountVHDXReadOnly attaches a committed layer.vhdx directly read-only
+// (refcounted and shared across pods on the node) and binds target to it with
+// zero sandbox.vhdx allocation.
+func (m *Mount) mountVHDXReadOnly(target, layerVHDX string) (retErr error) {
+	volume, err := acquireReadOnlyVHDX(layerVHDX)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			if rErr := releaseReadOnlyVHDX(layerVHDX); rErr != nil {
+				log.G(context.TODO()).WithError(rErr).Error("failed to release read-only vhdx during mount failure cleanup")
+			}
+		}
+	}()
+	if err := bindfilter.ApplyFileBinding(target, volume, true); err != nil {
+		return fmt.Errorf("failed to bind read-only vhdx %s: %w", layerVHDX, err)
+	}
+	defer func() {
+		if retErr != nil {
+			if bErr := bindfilter.RemoveFileBinding(target); bErr != nil {
+				log.G(context.TODO()).WithError(bErr).Error("failed to remove binding during read-only vhdx mount failure cleanup")
+			}
+		}
+	}()
+	if err := os.WriteFile(filepath.Clean(target)+":"+sourceStreamName, []byte(layerVHDX), 0666); err != nil {
+		return fmt.Errorf("failed to record source for read-only vhdx %s: %w", layerVHDX, err)
+	}
+	if err := os.WriteFile(filepath.Clean(target)+":"+typeStreamName, []byte(vhdxROMountType), 0666); err != nil {
+		return fmt.Errorf("failed to record type for read-only vhdx %s: %w", layerVHDX, err)
+	}
+	return nil
+}
+
+// Mounted reports whether a binding has target as its root. A host restart
+// removes bindings and leaves their roots as plain directories.
+func Mounted(target string) (bool, error) {
+	id, err := fileIdentity(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	mappings, err := bindfilter.GetBindMappings(filepath.Dir(filepath.Clean(target)))
+	if err != nil {
+		return false, fmt.Errorf("failed to list the bindings on the volume of %s: %w", target, err)
+	}
+	for _, m := range mappings {
+		mid, err := fileIdentity(m.MountPoint)
+		if err != nil {
+			// The root of another binding that is gone is not target.
+			continue
+		}
+		if mid == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type identity struct {
+	volume, indexHigh, indexLow uint32
+}
+
+// fileIdentity returns the volume and file index of path, which tell two
+// names for one directory from two directories.
+func fileIdentity(path string) (identity, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return identity{}, err
+	}
+	h, err := windows.CreateFile(p, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return identity{}, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer windows.CloseHandle(h) //nolint:errcheck
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return identity{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	return identity{fi.VolumeSerialNumber, fi.FileIndexHigh, fi.FileIndexLow}, nil
 }
 
 // ParentLayerPathsFlag is the options flag used to represent the JSON encoded
@@ -127,7 +349,9 @@ func (m *Mount) GetParentPaths() ([]string, error) {
 }
 
 // Unmount the mount at the provided path
-func Unmount(mount string, flags int) error {
+func Unmount(mount string, flags int) (retErr error) {
+	stop := traceMountSpan("Unmount", etw.StringField("target", mount))
+	defer func() { stop(retErr) }()
 	mount = filepath.Clean(mount)
 	adsFile := mount + ":" + sourceStreamName
 	var layerPath string
@@ -139,6 +363,17 @@ func Unmount(mount string, flags int) error {
 		}
 		layerPath = string(layerPathb)
 	}
+	var mountType string
+	if b, err := os.ReadFile(mount + ":" + typeStreamName); err == nil {
+		mountType = string(b)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to retrieve type of layer %s: %w", mount, err)
+	}
+	if mountType != "" {
+		if err := os.Remove(mount + ":" + typeStreamName); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) {
+			return fmt.Errorf("failed to clear the type recorded on %s: %w", mount, err)
+		}
+	}
 
 	if err := bindfilter.RemoveFileBinding(mount); err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_FOUND) {
@@ -149,6 +384,12 @@ func Unmount(mount string, flags int) error {
 	}
 
 	if layerPath != "" {
+		if mountType == vhdxROMountType {
+			if err := releaseReadOnlyVHDX(layerPath); err != nil {
+				return fmt.Errorf("failed to release read-only vhdx %s: %w", mount, err)
+			}
+			return nil
+		}
 		var (
 			home, layerID = filepath.Split(layerPath)
 			di            = hcsshim.DriverInfo{
@@ -156,8 +397,10 @@ func Unmount(mount string, flags int) error {
 			}
 		)
 
-		if err := hcsshim.UnprepareLayer(di, layerID); err != nil {
-			return fmt.Errorf("failed to unprepare layer %s: %w", mount, err)
+		if mountType != VHDXMountType {
+			if err := hcsshim.UnprepareLayer(di, layerID); err != nil {
+				return fmt.Errorf("failed to unprepare layer %s: %w", mount, err)
+			}
 		}
 
 		if err := hcsshim.DeactivateLayer(di, layerID); err != nil {

@@ -56,6 +56,17 @@ func addVolatileOptionOnImageVolumeMount(mounts []mount.Mount) []mount.Mount {
 		if m.Type != "overlay" || slices.Contains(m.Options, "volatile") || slices.Contains(m.Options, "fsync=volatile") {
 			continue
 		}
+		// Kernel overlayfs rejects volatile on read-only lowerdir-only mounts (no upperdir).
+		hasUpper := false
+		for _, opt := range m.Options {
+			if len(opt) > len("upperdir=") && opt[:len("upperdir=")] == "upperdir=" {
+				hasUpper = true
+				break
+			}
+		}
+		if !hasUpper {
+			continue
+		}
 		mounts[i].Options = append(mounts[i].Options, "volatile")
 	}
 	return mounts

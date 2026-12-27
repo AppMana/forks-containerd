@@ -304,13 +304,13 @@ func (s *blockCIMSnapshotter) createSnapshot(ctx context.Context, kind snapshots
 			o(&snapshotInfo)
 		}
 
-		sizeInBytes, err := getRequestedScratchSize(ctx, snapshotInfo)
+		sizeInBytes, err := RequestedScratchSize(ctx, snapshotInfo)
 		if err != nil {
 			return err
 		}
 
 		var makeUVMScratch bool
-		if _, ok := snapshotInfo.Labels[uvmScratchLabel]; ok {
+		if _, ok := snapshotInfo.Labels[UVMScratchLabel]; ok {
 			makeUVMScratch = true
 		}
 

@@ -153,8 +153,15 @@ func (c *criService) mutateImageMount(
 
 		// Keep the snapshot on failure because the leased mount-manager
 		// activation can back-reference it. Sandbox cleanup and GC
-		// release both resources.
-		mounts, err := s.Prepare(ctx, target, chainID, snapshotOpts...)
+		// release both resources. Use View for read-only image volumes so
+		// snapshotters avoid creating writable scratches (e.g. overlayfs
+		// upperdir/workdir, btrfs rw subvol, or Windows 38 MiB sandbox.vhdx).
+		var mounts []mount.Mount
+		if extraMount.GetReadonly() {
+			mounts, err = s.View(ctx, target, chainID, snapshotOpts...)
+		} else {
+			mounts, err = s.Prepare(ctx, target, chainID, snapshotOpts...)
+		}
 		if err != nil {
 			if errdefs.IsAlreadyExists(err) {
 				mounts, err = s.Mounts(ctx, target)

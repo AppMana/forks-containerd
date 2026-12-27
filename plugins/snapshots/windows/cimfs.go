@@ -277,7 +277,7 @@ func (s *cimFSSnapshotter) convertScratchToCim(ctx context.Context, key string) 
 	if len(sn.ParentIDs) == 0 {
 		return fmt.Errorf("scratch snapshot %s has no parent layers: %w", key, errdefs.ErrFailedPrecondition)
 	}
-	if _, ok := info.Labels[uvmScratchLabel]; ok {
+	if _, ok := info.Labels[UVMScratchLabel]; ok {
 		return fmt.Errorf("committing a utility VM scratch snapshot isn't supported: %w", errdefs.ErrNotImplemented)
 	}
 
@@ -409,13 +409,13 @@ func (s *cimFSSnapshotter) createSnapshot(ctx context.Context, kind snapshots.Ki
 			o(&snapshotInfo)
 		}
 
-		sizeInBytes, err := getRequestedScratchSize(ctx, snapshotInfo)
+		sizeInBytes, err := RequestedScratchSize(ctx, snapshotInfo)
 		if err != nil {
 			return err
 		}
 
 		var makeUVMScratch bool
-		if _, ok := snapshotInfo.Labels[uvmScratchLabel]; ok {
+		if _, ok := snapshotInfo.Labels[UVMScratchLabel]; ok {
 			makeUVMScratch = true
 		}
 

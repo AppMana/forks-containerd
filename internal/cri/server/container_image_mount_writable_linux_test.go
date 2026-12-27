@@ -300,7 +300,15 @@ func TestImageVolumeWritableMountKeys(t *testing.T) {
 	assert.Equal(t, filepath.Join(e.c.getImageVolumeBaseDir(e.sandboxID), "volume-a"), rwA.HostPath)
 	assert.Equal(t, filepath.Join(e.c.getImageVolumeBaseDir(e.sandboxID), "volume-b"), rwB.HostPath)
 
-	for _, key := range []string{shared, rwA.HostPath, rwB.HostPath} {
+	roInfo, err := e.snapshotter.Stat(e.ctx, shared)
+	require.NoError(t, err, shared)
+	assert.Equal(t, snapshots.KindView, roInfo.Kind, shared)
+	assert.Equal(t, e.chainID, roInfo.Parent, shared)
+	roMI, err := mount.Lookup(shared)
+	require.NoError(t, err)
+	assert.Equal(t, shared, roMI.Mountpoint)
+
+	for _, key := range []string{rwA.HostPath, rwB.HostPath} {
 		info, err := e.snapshotter.Stat(e.ctx, key)
 		require.NoError(t, err, key)
 		assert.Equal(t, snapshots.KindActive, info.Kind, key)
@@ -374,8 +382,11 @@ func TestCleanupImageMountsRemovesWritableSnapshots(t *testing.T) {
 	e.mutate(t, ro, rwA, rwB)
 
 	keys := []string{ro.HostPath, rwA.HostPath, rwB.HostPath}
+	roMounts, err := e.snapshotter.Mounts(e.ctx, ro.HostPath)
+	require.NoError(t, err)
+	assert.Equal(t, "bind", roMounts[0].Type, "read-only single-layer view should bind directly without overlayfs upperdir")
 	var upperDirs []string
-	for _, key := range keys {
+	for _, key := range []string{rwA.HostPath, rwB.HostPath} {
 		mounts, err := e.snapshotter.Mounts(e.ctx, key)
 		require.NoError(t, err)
 		upperDirs = append(upperDirs, overlayUpperDir(t, mounts))
@@ -390,7 +401,7 @@ func TestCleanupImageMountsRemovesWritableSnapshots(t *testing.T) {
 		_, err = os.Stat(key)
 		assert.True(t, os.IsNotExist(err), "mount point %s should be removed", key)
 	}
-	_, err := os.Stat(e.c.getImageVolumeBaseDir(e.sandboxID))
+	_, err = os.Stat(e.c.getImageVolumeBaseDir(e.sandboxID))
 	assert.True(t, os.IsNotExist(err))
 
 	_, err = e.db.GarbageCollect(e.ctx)
