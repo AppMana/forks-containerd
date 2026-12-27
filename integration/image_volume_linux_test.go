@@ -154,7 +154,7 @@ func TestImageVolumeBasic(t *testing.T) {
 			volumeImg, err := containerdClient.GetImage(ctx, tc.imageVolumeImage)
 			require.NoError(t, err)
 
-			volumeImgTarget := filepath.Join(podCtx.imageVolumeDir(), volumeImg.Target().Digest.Encoded())
+			volumeImgTarget := filepath.Join(filepath.Dir(podCtx.imageVolumeDir()), "shared", "overlayfs", volumeImg.Target().Digest.Encoded())
 			_, err = snSrv.Mounts(ctx, volumeImgTarget)
 			require.NoError(t, err)
 
@@ -198,7 +198,7 @@ func TestImageVolumeReusableAfterFailure(t *testing.T) {
 	podCtx := newPodTCtx(t, runtimeService, t.Name(), "image-volume")
 	defer podCtx.stop(true)
 
-	target := filepath.Join(podCtx.imageVolumeDir(), img.Target().Digest.Encoded())
+	target := filepath.Join(filepath.Dir(podCtx.imageVolumeDir()), "shared", "overlayfs", img.Target().Digest.Encoded())
 
 	cfg := ContainerConfig("invalid-image-subpath", image,
 		WithImageVolumeMount(image, "does-not-exist", "/image-mount"))
@@ -261,11 +261,19 @@ func TestImageVolumeCheckVolatileOption(t *testing.T) {
 	}
 
 	containerImage := images.Get(images.Alpine)
-	podCtx, _, err := setupRunningContainerWithImageVolume(t, "", containerImage, containerImage, "", "/alpine")
-	require.NoError(t, err)
+	podCtx := newPodTCtx(t, runtimeService, t.Name(), "image-volume")
 	t.Cleanup(func() {
 		podCtx.stop(true)
 	})
+	pullImagesByCRI(t, imageService, containerImage)
+
+	// Read-only image volumes use snapshotter.View (no upperdir, so kernel
+	// overlayfs does not accept volatile); writable overlayfs image volumes
+	// use Prepare with an upperdir and carry the volatile option.
+	podCtx.createContainer("running", containerImage,
+		criruntime.ContainerState_CONTAINER_RUNNING,
+		WithCommand("sleep", "1d"),
+		WithWritableImageVolumeMount(containerImage, "volatile-vol", "/alpine"))
 
 	imageVolumeDir := podCtx.imageVolumeDir()
 	entries, err := os.ReadDir(imageVolumeDir)
@@ -304,18 +312,18 @@ func TestImageVolumeSetupIfContainerdRestarts(t *testing.T) {
 		{
 			name: "create target snapshot first",
 			beforeCreateContainer: func(t *testing.T, podCtx *podTCtx) {
-				target := filepath.Join(podCtx.imageVolumeDir(), alpineImageTarget)
+				target := filepath.Join(filepath.Dir(podCtx.imageVolumeDir()), "shared", "overlayfs", alpineImageTarget)
 
-				_, err := snSrv.Prepare(ctx, target, alpineImageChainID)
+				_, err := snSrv.View(ctx, target, alpineImageChainID)
 				require.NoError(t, err)
 			},
 		},
 		{
 			name: "create target snapshot/dir first",
 			beforeCreateContainer: func(t *testing.T, podCtx *podTCtx) {
-				target := filepath.Join(podCtx.imageVolumeDir(), alpineImageTarget)
+				target := filepath.Join(filepath.Dir(podCtx.imageVolumeDir()), "shared", "overlayfs", alpineImageTarget)
 
-				_, err := snSrv.Prepare(ctx, target, alpineImageChainID)
+				_, err := snSrv.View(ctx, target, alpineImageChainID)
 				require.NoError(t, err)
 
 				require.NoError(t, os.MkdirAll(target, 0755))
@@ -329,7 +337,7 @@ func TestImageVolumeSetupIfContainerdRestarts(t *testing.T) {
 				podCtx.stop(true)
 			}()
 
-			targetVolumeMount := filepath.Join(podCtx.imageVolumeDir(), alpineImageTarget)
+			targetVolumeMount := filepath.Join(filepath.Dir(podCtx.imageVolumeDir()), "shared", "overlayfs", alpineImageTarget)
 
 			tc.beforeCreateContainer(t, podCtx)
 

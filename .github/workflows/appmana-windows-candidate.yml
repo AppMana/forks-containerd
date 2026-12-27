@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   # The one place the fork release version is set. A tag build must carry this name.
-  VERSION: v2.3.8-appmana.post.1
+  VERSION: v2.3.8-appmana.post.2
 jobs:
   version:
     runs-on: ubuntu-24.04

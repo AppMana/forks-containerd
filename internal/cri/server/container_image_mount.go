@@ -310,7 +310,7 @@ func (c *criService) mutateImageMount(
 		// snapshotters avoid creating writable scratches (e.g. overlayfs
 		// upperdir/workdir, btrfs rw subvol, or Windows 38 MiB sandbox.vhdx).
 		var mounts []mount.Mount
-		if extraMount.GetReadonly() {
+		if extraMount.GetReadonly() && len(snapshotOpts) == 0 {
 			mounts, err = s.View(ctx, target, chainID, snapshotOpts...)
 		} else {
 			mounts, err = s.Prepare(ctx, target, chainID, snapshotOpts...)
